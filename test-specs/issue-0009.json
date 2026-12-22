@@ -1,0 +1,354 @@
+{
+  "schema_version": "1.0",
+  "issue": {
+    "number": 9,
+    "title": "APC calculation with Research4Life waivers and institutional agreements",
+    "body": "Implement `POST /v1/apc/quote` for accepted open-access articles.\n\nRules (apply in this order):\n1. Base APC is per journal, stored in USD (e.g. ScholarFlow Materials: USD 3,200).\n2. If the corresponding author's institution has an active institutional OA agreement, the APC is fully covered by the institution (author pays 0) — the institution is invoiced instead.\n3. Otherwise apply Research4Life waivers by the corresponding author's country: Group A → 100% waiver, Group B → 50% discount.\n4. Convert to the author's chosen currency (USD, EUR, GBP) using the daily ECB rate captured at quote time; round half-up to 2 decimals.\n5. Add VAT where applicable (EU individual authors without a VAT number pay their country's VAT rate; institutions with a valid VAT ID are reverse-charged).\n\nQuotes are valid for 30 days. The quote response should break down every line (base, waiver/discount, conversion rate, VAT).",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/9",
+    "labels": [
+      "enhancement",
+      "billing-service",
+      "priority:high"
+    ],
+    "state": "open",
+    "author": "sam-ledger",
+    "updated_at": ""
+  },
+  "spec": {
+    "summary": "billing-service exposes POST /v1/apc/quote for accepted open-access articles. The quote starts from the journal's base APC in USD; an active institutional OA agreement covers it in full (author pays 0 and the institution is invoiced); otherwise Research4Life Group A countries get a 100% waiver and Group B a 50% discount. The amount is converted to USD, EUR or GBP with the ECB daily rate captured at quote time, rounded half-up to 2 decimals, and VAT is added for EU individuals without a VAT number (their country's rate) while institutions with a valid VAT ID are reverse-charged. Quotes are valid for 30 days and itemise every line.",
+    "service": "billing-service",
+    "issue_kind": "Feature",
+    "risk": "High",
+    "risk_rationale": "Direct financial impact and tax compliance: wrong waivers, rounding or VAT treatment mean over- or under-charging authors and invoicing errors.",
+    "assumptions": [
+      "Research4Life group membership comes from a configured country list; tests use fixture countries MW (Group A) and GH (Group B) rather than the live list.",
+      "VAT is calculated on the converted amount after waivers and rounded half-up to 2 decimals.",
+      "Monetary values use Decimal throughout; no floats.",
+      "Non-EU individuals are not charged VAT."
+    ],
+    "open_questions": [
+      "Which ECB rate is used on weekends or holidays, and what happens if the rate feed is unavailable?",
+      "How is the institution's VAT ID validated (VIES lookup at quote time?)",
+      "Which currency is the institution invoiced in under an agreement?",
+      "Can an accepted quote be re-issued after expiry with a new rate, and is the old quote voided?"
+    ],
+    "out_of_scope": [
+      "Payment collection and card processing",
+      "Invoice PDF generation",
+      "Agreement management UI"
+    ],
+    "acceptance_criteria": [
+      {
+        "ref": "AC1",
+        "title": "Base APC from journal",
+        "given": "an accepted OA article in ScholarFlow Materials (base USD 3,200) with no agreement or waiver",
+        "when": "a USD quote is requested",
+        "then": "the total is 3200.00 USD",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC2",
+        "title": "Institutional agreement takes precedence",
+        "given": "the corresponding author's institution has an active OA agreement",
+        "when": "a quote is requested",
+        "then": "author_amount is 0.00, the institution is the payer of the full APC, and no Research4Life rule is applied",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC3",
+        "title": "Research4Life waivers",
+        "given": "no active agreement and a corresponding author in a Group A or Group B country",
+        "when": "a quote is requested",
+        "then": "Group A receives a 100% waiver and Group B a 50% discount, each shown as a line item",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC4",
+        "title": "Currency conversion and rounding",
+        "given": "a chosen currency of EUR or GBP",
+        "when": "the quote is calculated",
+        "then": "the ECB rate captured at quote time is stored on the quote and the converted amount is rounded half-up to 2 decimals",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC5",
+        "title": "VAT treatment",
+        "given": "a quote for a payer",
+        "when": "VAT is determined",
+        "then": "EU individuals without a VAT number pay their country's rate; institutions with a valid VAT ID are reverse-charged (0 VAT, reverse-charge note); others pay no VAT",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC6",
+        "title": "Breakdown and validity",
+        "given": "a successful quote",
+        "when": "it is returned",
+        "then": "it lists base, waiver/discount, rate, converted subtotal, VAT and total whose lines sum to the total, and expires_at is 30 days after created_at",
+        "priority": "Must"
+      }
+    ],
+    "test_cases": [
+      {
+        "ref": "TC01",
+        "title": "USD quote with no waiver equals base APC",
+        "acceptance_criteria": [
+          "AC1"
+        ],
+        "test_type": "Unit",
+        "technique": "Happy Path",
+        "category": "Positive",
+        "priority": "P0",
+        "preconditions": "ApcCalculator with journal fixture ScholarFlow Materials base USD 3,200.",
+        "test_data": "Corresponding author in US, individual, currency USD.",
+        "steps": [
+          "Calculate the quote"
+        ],
+        "expected_result": "subtotal 3200.00, VAT 0.00, total 3200.00 USD.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_usd_quote_without_waiver_equals_base_apc"
+      },
+      {
+        "ref": "TC02",
+        "title": "Active institutional agreement covers the APC in full",
+        "acceptance_criteria": [
+          "AC2"
+        ],
+        "test_type": "Unit",
+        "technique": "Equivalence Partitioning",
+        "category": "Positive",
+        "priority": "P0",
+        "preconditions": "Agreement AG-17 for ROR 052gg0110 active 2026-01-01..2026-12-31; quote date 2026-12-21.",
+        "test_data": "Corresponding author affiliated with ROR 052gg0110, currency EUR.",
+        "steps": [
+          "Calculate the quote"
+        ],
+        "expected_result": "author_amount 0.00; payer = institution AG-17 for the full APC; line item 'Institutional agreement AG-17'.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_institutional_agreement_covers_apc"
+      },
+      {
+        "ref": "TC03",
+        "title": "Agreement takes precedence over a Group A waiver",
+        "acceptance_criteria": [
+          "AC2",
+          "AC3"
+        ],
+        "test_type": "Unit",
+        "technique": "Decision Table",
+        "category": "Edge Case",
+        "priority": "P1",
+        "preconditions": "Active agreement AG-22 for an institution in MW (Group A fixture).",
+        "test_data": "Corresponding author at that institution.",
+        "steps": [
+          "Calculate the quote"
+        ],
+        "expected_result": "Agreement line applied; no Research4Life line present.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_agreement_precedes_research4life_waiver"
+      },
+      {
+        "ref": "TC04",
+        "title": "Agreement expired yesterday is not applied",
+        "acceptance_criteria": [
+          "AC2"
+        ],
+        "test_type": "Unit",
+        "technique": "Boundary Value Analysis",
+        "category": "Edge Case",
+        "priority": "P1",
+        "preconditions": "Agreement AG-17 ending 2026-12-20; quote date 2026-12-21; second run with quote date 2026-12-20.",
+        "test_data": "US-based institution, currency USD.",
+        "steps": [
+          "Calculate on both dates"
+        ],
+        "expected_result": "On 2026-12-20 the agreement applies (author 0.00); on 2026-12-21 the author is quoted 3200.00.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_expired_agreement_not_applied"
+      },
+      {
+        "ref": "TC05",
+        "title": "Group A waiver and Group B discount",
+        "acceptance_criteria": [
+          "AC3"
+        ],
+        "test_type": "Unit",
+        "technique": "Equivalence Partitioning",
+        "category": "Positive",
+        "priority": "P0",
+        "preconditions": "Country fixtures: MW = Group A, GH = Group B, US = none.",
+        "test_data": "Three corresponding authors, currency USD.",
+        "steps": [
+          "Calculate a quote for each country"
+        ],
+        "expected_result": "MW total 0.00 (waiver line -3200.00); GH total 1600.00 (discount line -1600.00); US total 3200.00.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_research4life_group_a_and_b"
+      },
+      {
+        "ref": "TC06",
+        "title": "Conversion stores the rate and rounds half-up",
+        "acceptance_criteria": [
+          "AC4"
+        ],
+        "test_type": "Unit",
+        "technique": "Boundary Value Analysis",
+        "category": "Edge Case",
+        "priority": "P0",
+        "preconditions": "ECB rate provider stubbed.",
+        "test_data": "GH author (subtotal USD 1600.00); USD->EUR 0.912340625 gives 1459.745 exactly; USD->GBP 0.78125 gives 1250.00.",
+        "steps": [
+          "Calculate EUR quote",
+          "Calculate GBP quote"
+        ],
+        "expected_result": "EUR subtotal 1459.75 (half-up, not 1459.74 half-even) with rate 0.912340625 stored on the quote; GBP subtotal 1250.00.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_currency_conversion_rounds_half_up_and_stores_rate"
+      },
+      {
+        "ref": "TC07",
+        "title": "VAT decision table",
+        "acceptance_criteria": [
+          "AC5"
+        ],
+        "test_type": "Unit",
+        "technique": "Decision Table",
+        "category": "Positive",
+        "priority": "P0",
+        "preconditions": "VAT rate fixtures DE 19%, FR 20%; EUR quotes with subtotal 2923.84.",
+        "test_data": "Payers: DE individual no VAT number; DE individual with VAT number; FR institution with valid VAT ID; US individual.",
+        "steps": [
+          "Calculate a quote for each payer"
+        ],
+        "expected_result": "DE individual no VAT no.: VAT 555.53, total 3479.37; DE with VAT no.: VAT 0.00 reverse charge; FR institution: VAT 0.00 with note 'Reverse charge - Art. 196 Directive 2006/112/EC'; US: VAT 0.00, no note.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_vat_decision_table"
+      },
+      {
+        "ref": "TC08",
+        "title": "Unsupported currency is rejected",
+        "acceptance_criteria": [
+          "AC4"
+        ],
+        "test_type": "API",
+        "technique": "Equivalence Partitioning",
+        "category": "Negative",
+        "priority": "P2",
+        "preconditions": "Accepted OA article A-9001.",
+        "test_data": "currency=JPY; currency missing.",
+        "steps": [
+          "POST /v1/apc/quote with each currency"
+        ],
+        "expected_result": "JPY -> 422 UNSUPPORTED_CURRENCY; missing currency -> 422 with a field error on currency; no quote stored.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_unsupported_currency_rejected"
+      },
+      {
+        "ref": "TC09",
+        "title": "Quote lines sum to total and expiry is 30 days",
+        "acceptance_criteria": [
+          "AC6"
+        ],
+        "test_type": "API",
+        "technique": "Boundary Value Analysis",
+        "category": "Positive",
+        "priority": "P1",
+        "preconditions": "Frozen clock 2026-12-21T10:00:00Z.",
+        "test_data": "GH individual, EUR.",
+        "steps": [
+          "POST /v1/apc/quote",
+          "Sum line items",
+          "GET the quote at 2027-01-20T09:59:59Z and at 2027-01-20T10:00:00Z"
+        ],
+        "expected_result": "Line items sum exactly to total; expires_at = 2027-01-20T10:00:00Z; first GET shows status VALID, second shows EXPIRED.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_quote_breakdown_and_30_day_validity"
+      },
+      {
+        "ref": "TC10",
+        "title": "Quotes are refused for non-accepted or non-OA articles",
+        "acceptance_criteria": [
+          "AC1"
+        ],
+        "test_type": "API",
+        "technique": "Equivalence Partitioning",
+        "category": "Negative",
+        "priority": "P2",
+        "preconditions": "Article A-9002 UNDER_REVIEW; article A-9003 ACCEPTED but subscription model.",
+        "test_data": "Valid quote requests.",
+        "steps": [
+          "POST /v1/apc/quote for each article"
+        ],
+        "expected_result": "Both return 409 (APC_NOT_APPLICABLE) and no quote is stored.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_quote_refused_for_ineligible_articles"
+      }
+    ]
+  },
+  "revision": 1,
+  "generated_at": "2026-12-22T00:03:53+00:00",
+  "generator": "claude-opus-5-5 (seed)",
+  "issue_fingerprint": "e3190e3a3366877c",
+  "quality_warnings": [],
+  "review": {
+    "TC01": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC02": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC03": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC04": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC05": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC06": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC07": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC08": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC09": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC10": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    }
+  }
+}

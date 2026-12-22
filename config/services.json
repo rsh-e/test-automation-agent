@@ -1,0 +1,41 @@
+{
+  "project": {
+    "name": "ScholarFlow",
+    "id_prefix": "SF",
+    "description": "ScholarFlow is a cloud-native scholarly publishing platform: authors submit manuscripts, editors run peer review, accepted articles get DOIs and are published and discovered through search and a Content API used by institutions and text-mining partners. Python 3.12 microservices (FastAPI, Pydantic v2, SQLAlchemy 2, PostgreSQL 16, Redis 7, Kafka with Avro + Confluent Schema Registry, S3-compatible object storage, OpenSearch). Deployed on Kubernetes (EKS); services talk over REST (OpenAPI 3.1) and async events. Tests use pytest, pytest-asyncio, httpx, testcontainers, moto (S3), respx (HTTP mocking), Pact for consumer-driven contracts and Locust for load."
+  },
+  "services": {
+    "submission-service": {
+      "team": "Team Atlas (Submissions)",
+      "description": "Manuscript intake: metadata, author list, file uploads, submission state machine (DRAFT -> SUBMITTED -> UNDER_REVIEW -> REVISION_REQUESTED -> ACCEPTED | REJECTED | WITHDRAWN). Publishes manuscript domain events."
+    },
+    "peer-review-service": {
+      "team": "Team Minerva (Editorial & Review)",
+      "description": "Reviewer discovery and invitation, conflict-of-interest screening, review forms, editor decisions. Holds reviewer personal data (name, email, affiliation, ORCID)."
+    },
+    "research-integrity-service": {
+      "team": "Team Sentinel (Research Integrity)",
+      "description": "Similarity checks via an external similarity provider, image manipulation checks, paper-mill signals; produces integrity reports for editors."
+    },
+    "metadata-service": {
+      "team": "Team Codex (Metadata & Identifiers)",
+      "description": "Canonical article metadata, ORCID and ROR validation, Crossref DOI registration, JATS XML generation."
+    },
+    "search-service": {
+      "team": "Team Lumen (Discovery)",
+      "description": "OpenSearch-backed article search and ranking; consumes publication and retraction events."
+    },
+    "content-delivery-service": {
+      "team": "Team Nova (Content Access)",
+      "description": "Serves article landing pages, PDFs and full text; enforces entitlements, embargoes and open-access licences."
+    },
+    "billing-service": {
+      "team": "Team Ledger (Commerce)",
+      "description": "Article Processing Charge (APC) quotes and invoices, waivers, institutional open-access agreements, currency and tax."
+    },
+    "api-gateway": {
+      "team": "Team Bastion (Platform & Security)",
+      "description": "Edge gateway for the public Content API: API-key auth, OAuth2 for institutions, rate limiting, request logging."
+    }
+  }
+}

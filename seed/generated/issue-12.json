@@ -1,0 +1,270 @@
+{
+  "summary": "content-delivery-service enforces embargoes on subscription articles: title, abstract, authors and references are always public; before the embargo end date full text (HTML and PDF) requires an entitlement (personal subscription, institutional IP range or SSO) and others receive 403 with a paywall payload. From 00:00 UTC on the embargo end date the author accepted manuscript (AAM) becomes public under CC BY-NC while the version of record stays entitlement-only. Gold OA articles are never embargoed. Embargo defaults to 12 months and journals may configure 0-24 months. Caching must never serve entitled content to unentitled users.",
+  "service": "content-delivery-service",
+  "issue_kind": "Feature",
+  "risk": "High",
+  "risk_rationale": "Leaking embargoed content loses subscription revenue and breaches licence terms; blocking content that should be open breaches funder OA mandates.",
+  "assumptions": [
+    "Embargo end date = publication date + configured months (calendar months, same day of month).",
+    "Paywall payload lists purchase options as {type, price, currency, url}.",
+    "CDN is CloudFront in staging and respects Cache-Control and Vary."
+  ],
+  "open_questions": [
+    "How is the end date computed when the publication day does not exist in the target month (e.g. published 31 Aug with a 6-month embargo, or 29 Feb)?",
+    "Does an embargo of 0 months make the AAM public immediately at publication time?",
+    "Should the AAM carry a visible notice linking to the version of record?"
+  ],
+  "out_of_scope": [
+    "Entitlement provisioning",
+    "Paywall UI design",
+    "Pay-per-view purchase flow"
+  ],
+  "acceptance_criteria": [
+    {
+      "ref": "AC1",
+      "title": "Metadata is always public",
+      "given": "any article, embargoed or not",
+      "when": "an anonymous user requests it",
+      "then": "title, abstract, authors and references are returned with 200",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC2",
+      "title": "Full text gated before embargo end",
+      "given": "a subscription article before its embargo end",
+      "when": "a user requests HTML or PDF full text",
+      "then": "entitled users (personal subscription, institutional IP range, SSO) receive 200; others receive 403 with a paywall payload listing purchase options",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC3",
+      "title": "AAM opens at 00:00 UTC on the end date",
+      "given": "the embargo end date has been reached",
+      "when": "an anonymous user requests the AAM",
+      "then": "it is served with licence CC BY-NC; the version of record remains entitlement-only",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC4",
+      "title": "Gold OA never embargoed",
+      "given": "a gold OA article",
+      "when": "an anonymous user requests full text at any time",
+      "then": "the version of record is served with 200",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC5",
+      "title": "Embargo configuration",
+      "given": "a journal configuration",
+      "when": "the embargo is unset or set to a value",
+      "then": "unset defaults to 12 months; 0-24 is accepted; other values are rejected",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC6",
+      "title": "Caching does not leak entitled content",
+      "given": "a CDN in front of the service",
+      "when": "an entitled request is followed by an unentitled request for the same URL",
+      "then": "the unentitled request receives 403, never the cached full text",
+      "priority": "Must"
+    }
+  ],
+  "test_cases": [
+    {
+      "ref": "TC01",
+      "title": "Anonymous user gets metadata of an embargoed article",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "API",
+      "technique": "Happy Path",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "Article 10.55555/sf.2026.000300 published 2026-03-15, 12-month embargo; frozen clock 2026-12-21.",
+      "test_data": "No credentials.",
+      "steps": [
+        "GET /v1/articles/10.55555/sf.2026.000300"
+      ],
+      "expected_result": "200 with title, abstract, authors, references; no full-text body or PDF link with a signed token.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_metadata_public_for_embargoed_article"
+    },
+    {
+      "ref": "TC02",
+      "title": "Unentitled full-text request returns paywall",
+      "acceptance_criteria": [
+        "AC2"
+      ],
+      "test_type": "API",
+      "technique": "Equivalence Partitioning",
+      "category": "Negative",
+      "priority": "P0",
+      "preconditions": "As TC01.",
+      "test_data": "Anonymous user from IP 192.0.2.50 (no institution).",
+      "steps": [
+        "GET /v1/articles/10.55555/sf.2026.000300/fulltext",
+        "GET /v1/articles/10.55555/sf.2026.000300/pdf"
+      ],
+      "expected_result": "Both 403 with JSON paywall {purchase_options:[...]} and no article body bytes.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_unentitled_fulltext_returns_paywall"
+    },
+    {
+      "ref": "TC03",
+      "title": "Entitlement types grant access before embargo end",
+      "acceptance_criteria": [
+        "AC2"
+      ],
+      "test_type": "API",
+      "technique": "Decision Table",
+      "category": "Positive",
+      "priority": "P0",
+      "preconditions": "Institution INST-1 with IP range 198.51.100.0/24 and SSO; personal subscriber U-5.",
+      "test_data": "Callers: U-5 token; anonymous from 198.51.100.10; SSO session for INST-1; anonymous from 203.0.113.9.",
+      "steps": [
+        "Request full text as each caller"
+      ],
+      "expected_result": "First three 200; last 403.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_entitlement_types_grant_fulltext_access"
+    },
+    {
+      "ref": "TC04",
+      "title": "AAM opens exactly at 00:00 UTC on the embargo end date",
+      "acceptance_criteria": [
+        "AC3"
+      ],
+      "test_type": "API",
+      "technique": "Boundary Value Analysis",
+      "category": "Edge Case",
+      "priority": "P0",
+      "preconditions": "Article published 2026-03-15 with 12-month embargo (end date 2027-03-15).",
+      "test_data": "Frozen clock 2027-03-14T23:59:59Z, then 2027-03-15T00:00:00Z; anonymous user.",
+      "steps": [
+        "Request the AAM at each time"
+      ],
+      "expected_result": "23:59:59 -> 403; 00:00:00 -> 200 with license=CC BY-NC 4.0 and version=AAM.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_aam_opens_at_midnight_utc_on_embargo_end"
+    },
+    {
+      "ref": "TC05",
+      "title": "Version of record stays gated after the embargo",
+      "acceptance_criteria": [
+        "AC3"
+      ],
+      "test_type": "API",
+      "technique": "Equivalence Partitioning",
+      "category": "Negative",
+      "priority": "P0",
+      "preconditions": "Clock 2027-06-01 (after embargo end).",
+      "test_data": "Anonymous user.",
+      "steps": [
+        "Request the version of record full text and PDF"
+      ],
+      "expected_result": "403 paywall for both.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_version_of_record_gated_after_embargo"
+    },
+    {
+      "ref": "TC06",
+      "title": "Gold OA article is open regardless of embargo config",
+      "acceptance_criteria": [
+        "AC4"
+      ],
+      "test_type": "API",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "Gold OA article in a journal configured with a 24-month embargo; published yesterday.",
+      "test_data": "Anonymous user.",
+      "steps": [
+        "Request full text and PDF"
+      ],
+      "expected_result": "200 for both with the article's CC licence.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_gold_oa_never_embargoed"
+    },
+    {
+      "ref": "TC07",
+      "title": "Embargo configuration boundaries and default",
+      "acceptance_criteria": [
+        "AC5"
+      ],
+      "test_type": "Unit",
+      "technique": "Boundary Value Analysis",
+      "category": "Edge Case",
+      "priority": "P1",
+      "preconditions": "JournalConfig validator.",
+      "test_data": "Values: unset, -1, 0, 24, 25, 12.5.",
+      "steps": [
+        "Validate each configuration"
+      ],
+      "expected_result": "unset -> 12; 0 and 24 accepted; -1, 25 and 12.5 rejected with a validation error.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_embargo_config_bounds_and_default"
+    },
+    {
+      "ref": "TC08",
+      "title": "Responses carry cache headers that prevent leakage",
+      "acceptance_criteria": [
+        "AC6"
+      ],
+      "test_type": "Security",
+      "technique": "Error Guessing",
+      "category": "Negative",
+      "priority": "P0",
+      "preconditions": "Service running locally.",
+      "test_data": "Entitled request and 403 request for the same full-text URL.",
+      "steps": [
+        "Request as entitled user",
+        "Request anonymously",
+        "Inspect Cache-Control and Vary"
+      ],
+      "expected_result": "Entitled response: Cache-Control: private, no-store; 403 response: Cache-Control: no-store; neither is marked public.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_fulltext_cache_headers_prevent_leakage"
+    },
+    {
+      "ref": "TC09",
+      "title": "CDN does not serve cached full text to an unentitled user",
+      "acceptance_criteria": [
+        "AC6"
+      ],
+      "test_type": "End-to-End",
+      "technique": "Error Guessing",
+      "category": "Negative",
+      "priority": "P1",
+      "preconditions": "Staging behind CloudFront.",
+      "test_data": "Entitled SSO session, then anonymous request from a non-institutional IP for the same URL within 10 s.",
+      "steps": [
+        "Load the PDF as the entitled user",
+        "Immediately request the same URL anonymously",
+        "Inspect X-Cache header"
+      ],
+      "expected_result": "Anonymous request returns 403; X-Cache is not 'Hit from cloudfront' for the full-text body.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_e2e_cdn_does_not_leak_entitled_content"
+    },
+    {
+      "ref": "TC10",
+      "title": "HTML and PDF are gated identically",
+      "acceptance_criteria": [
+        "AC2",
+        "AC3"
+      ],
+      "test_type": "API",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "Before and after embargo clocks as in TC04.",
+      "test_data": "Anonymous user; formats html, pdf, epub (if supported).",
+      "steps": [
+        "Request each format at each time"
+      ],
+      "expected_result": "Every format returns the same status for the same time and version.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_all_fulltext_formats_gated_identically"
+    }
+  ]
+}

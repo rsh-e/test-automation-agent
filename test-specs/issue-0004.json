@@ -1,0 +1,391 @@
+{
+  "schema_version": "1.0",
+  "issue": {
+    "number": 4,
+    "title": "Register DOIs with Crossref when an article is accepted",
+    "body": "When a manuscript transitions to `ACCEPTED`, metadata-service must mint and register a DOI.\n\n- DOI pattern: `10.55555/sf.{yyyy}.{6-digit sequence}` e.g. `10.55555/sf.2026.000123`. Sequence resets each calendar year.\n- Build Crossref deposit XML (schema 5.3.1) with title, authors (with ORCID where verified), journal, licence, abstract.\n- POST to the Crossref deposit API. Crossref processes deposits asynchronously, so poll the submission status until success/failure.\n- Must be idempotent: if the ACCEPTED event is delivered twice we must not mint two DOIs.\n- Retry transient failures (5xx, timeouts) with exponential backoff up to 5 attempts; after that raise an alert and set status `DOI_REGISTRATION_FAILED`.\n- Crossref XML validation errors are not retried; surface them to the production team.",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/4",
+    "labels": [
+      "enhancement",
+      "metadata-service",
+      "priority:high"
+    ],
+    "state": "open",
+    "author": "tom-codex",
+    "updated_at": ""
+  },
+  "spec": {
+    "summary": "When a manuscript becomes ACCEPTED, metadata-service mints a DOI of the form 10.55555/sf.{yyyy}.{6-digit sequence} (sequence resets each calendar year), builds a Crossref 5.3.1 deposit with title, authors (verified ORCIDs only), journal, licence and abstract, submits it and polls the asynchronous submission status. Processing is idempotent under duplicate ACCEPTED events. Transient failures are retried with exponential backoff up to 5 attempts, after which status is DOI_REGISTRATION_FAILED and an alert fires; XML validation errors are not retried and are surfaced to the production team.",
+    "service": "metadata-service",
+    "issue_kind": "Feature",
+    "risk": "High",
+    "risk_rationale": "DOIs are permanent public identifiers: duplicates or malformed deposits cannot be cleanly undone and break citation linking.",
+    "assumptions": [
+      "The year in the DOI is the UTC calendar year of the ACCEPTED transition.",
+      "Backoff base is 2 s doubling per attempt (2, 4, 8, 16 s) with jitter; tests assert monotonically increasing delays rather than exact values.",
+      "Alerts are emitted as a metric doi_registration_failed_total plus a PagerDuty event.",
+      "Validation errors are surfaced as a task in the production team's queue (production-issues topic)."
+    ],
+    "open_questions": [
+      "Which timezone defines the calendar year for the sequence reset (UTC assumed)?",
+      "How long should status polling continue before Crossref is considered unresponsive?",
+      "Should a DOI number be reserved (and skipped) if registration finally fails, or reused?"
+    ],
+    "out_of_scope": [
+      "DOI updates for corrections or retractions",
+      "Reference (citation) deposits",
+      "Crossref billing reconciliation"
+    ],
+    "acceptance_criteria": [
+      {
+        "ref": "AC1",
+        "title": "DOI minted with the yearly sequence",
+        "given": "a manuscript transitions to ACCEPTED in 2026 and 122 DOIs were minted in 2026",
+        "when": "metadata-service handles the event",
+        "then": "the DOI 10.55555/sf.2026.000123 is assigned and the sequence restarts at 000001 on 1 January",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC2",
+        "title": "Deposit XML is valid and complete",
+        "given": "an accepted article with metadata",
+        "when": "the deposit is built",
+        "then": "it validates against Crossref schema 5.3.1 and contains title, all authors, journal, licence URL and abstract, with ORCID only for VERIFIED iDs",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC3",
+        "title": "Asynchronous status is polled to completion",
+        "given": "a deposit accepted by Crossref for processing",
+        "when": "polling reports success",
+        "then": "the article's DOI status becomes REGISTERED",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC4",
+        "title": "Duplicate events do not mint duplicate DOIs",
+        "given": "the ACCEPTED event is delivered more than once, including concurrently",
+        "when": "the events are processed",
+        "then": "exactly one DOI is minted and exactly one deposit is submitted",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC5",
+        "title": "Transient failures retried then failed with alert",
+        "given": "Crossref returns 5xx or times out",
+        "when": "registration is attempted",
+        "then": "it is retried with increasing backoff up to 5 attempts in total; after the 5th failure status is DOI_REGISTRATION_FAILED and an alert is raised",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC6",
+        "title": "Validation errors are not retried",
+        "given": "Crossref reports an XML validation error",
+        "when": "the result is processed",
+        "then": "no retry is made, status is DOI_REGISTRATION_FAILED with the Crossref message, and a task is raised for the production team",
+        "priority": "Must"
+      }
+    ],
+    "test_cases": [
+      {
+        "ref": "TC01",
+        "title": "DOI is formatted with zero-padded 6-digit sequence",
+        "acceptance_criteria": [
+          "AC1"
+        ],
+        "test_type": "Unit",
+        "technique": "Equivalence Partitioning",
+        "category": "Positive",
+        "priority": "P0",
+        "preconditions": "None (DoiMinter.format).",
+        "test_data": "(2026, 123) -> 10.55555/sf.2026.000123; (2026, 1) -> 10.55555/sf.2026.000001; (2026, 999999) -> 10.55555/sf.2026.999999.",
+        "steps": [
+          "Call format for each pair",
+          "Call format with sequence 1,000,000"
+        ],
+        "expected_result": "Exact expected strings for the three pairs; 1,000,000 raises SequenceExhausted.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_doi_format_zero_padded_sequence"
+      },
+      {
+        "ref": "TC02",
+        "title": "Sequence resets at the calendar year boundary",
+        "acceptance_criteria": [
+          "AC1"
+        ],
+        "test_type": "Integration",
+        "technique": "Boundary Value Analysis",
+        "category": "Edge Case",
+        "priority": "P1",
+        "preconditions": "PostgreSQL testcontainer; 2026 sequence at 000457; frozen clock.",
+        "test_data": "Acceptances at 2026-12-31T23:59:59Z and 2027-01-01T00:00:00Z.",
+        "steps": [
+          "Mint a DOI at each timestamp"
+        ],
+        "expected_result": "10.55555/sf.2026.000458 then 10.55555/sf.2027.000001.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_doi_sequence_resets_each_year"
+      },
+      {
+        "ref": "TC03",
+        "title": "Deposit XML validates against Crossref 5.3.1 XSD",
+        "acceptance_criteria": [
+          "AC2"
+        ],
+        "test_type": "Contract",
+        "technique": "Happy Path",
+        "category": "Positive",
+        "priority": "P0",
+        "preconditions": "Crossref 5.3.1 XSD bundled as a test fixture.",
+        "test_data": "Article with 3 authors incl. 'José Müller-Łukasiewicz', CC BY 4.0 licence, abstract with <sub> markup.",
+        "steps": [
+          "Build the deposit XML",
+          "Validate it with lxml against the XSD",
+          "Assert required elements"
+        ],
+        "expected_result": "XML validates; titles, 3 contributors, journal, licence URL https://creativecommons.org/licenses/by/4.0/ and abstract are present; UTF-8 names are intact.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_crossref_deposit_validates_against_xsd"
+      },
+      {
+        "ref": "TC04",
+        "title": "Only VERIFIED ORCID iDs are included in the deposit",
+        "acceptance_criteria": [
+          "AC2"
+        ],
+        "test_type": "Unit",
+        "technique": "Decision Table",
+        "category": "Edge Case",
+        "priority": "P1",
+        "preconditions": "None.",
+        "test_data": "Authors: A (VERIFIED 0000-0002-1825-0097), B (UNVERIFIED 0000-0001-5109-3700), C (no iD).",
+        "steps": [
+          "Build the deposit XML",
+          "Extract <ORCID> elements"
+        ],
+        "expected_result": "Only author A has an ORCID element, with authenticated='true'.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_deposit_includes_only_verified_orcids"
+      },
+      {
+        "ref": "TC05",
+        "title": "Redelivered ACCEPTED event mints one DOI",
+        "acceptance_criteria": [
+          "AC4"
+        ],
+        "test_type": "Integration",
+        "technique": "Error Guessing",
+        "category": "Edge Case",
+        "priority": "P0",
+        "preconditions": "Kafka and PostgreSQL testcontainers; Crossref mocked.",
+        "test_data": "Same ManuscriptStatusChanged event (event_id e-1) delivered twice sequentially.",
+        "steps": [
+          "Publish the event twice",
+          "Wait for the consumer to process both",
+          "Count DOIs and deposit calls for the manuscript"
+        ],
+        "expected_result": "One DOI row, one deposit request; second delivery logged as duplicate and acknowledged.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_duplicate_accepted_event_mints_single_doi"
+      },
+      {
+        "ref": "TC06",
+        "title": "Concurrent duplicate events mint one DOI",
+        "acceptance_criteria": [
+          "AC4"
+        ],
+        "test_type": "Integration",
+        "technique": "Error Guessing",
+        "category": "Edge Case",
+        "priority": "P0",
+        "preconditions": "Two consumer instances; PostgreSQL testcontainer.",
+        "test_data": "Two copies of event e-2 processed at the same time (barrier-synchronised).",
+        "steps": [
+          "Run both handlers concurrently",
+          "Count DOIs and deposits"
+        ],
+        "expected_result": "Exactly one DOI and one deposit; the losing handler exits cleanly on the unique constraint without consuming a sequence number twice.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_concurrent_accepted_events_mint_single_doi"
+      },
+      {
+        "ref": "TC07",
+        "title": "Successful polling marks DOI REGISTERED",
+        "acceptance_criteria": [
+          "AC3"
+        ],
+        "test_type": "Integration",
+        "technique": "State Transition",
+        "category": "Positive",
+        "priority": "P1",
+        "preconditions": "Crossref mocked: deposit returns 200 with submission id; status endpoint returns 'in_process' twice then 'completed/success'.",
+        "test_data": "Manuscript M-4001.",
+        "steps": [
+          "Trigger registration",
+          "Run the poller until it stops"
+        ],
+        "expected_result": "Status transitions PENDING -> SUBMITTED -> REGISTERED; 3 status polls made.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_polling_success_marks_registered"
+      },
+      {
+        "ref": "TC08",
+        "title": "Transient failures are retried with increasing backoff",
+        "acceptance_criteria": [
+          "AC5"
+        ],
+        "test_type": "Integration",
+        "technique": "Error Guessing",
+        "category": "Positive",
+        "priority": "P1",
+        "preconditions": "Crossref mocked: 503, 503, then 200; sleep function injected and recorded.",
+        "test_data": "Manuscript M-4002.",
+        "steps": [
+          "Trigger registration",
+          "Inspect recorded sleep durations and attempts"
+        ],
+        "expected_result": "3 attempts; registration proceeds to SUBMITTED; delays strictly increase between attempts.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_transient_errors_retried_with_backoff"
+      },
+      {
+        "ref": "TC09",
+        "title": "Five consecutive failures set DOI_REGISTRATION_FAILED and alert",
+        "acceptance_criteria": [
+          "AC5"
+        ],
+        "test_type": "Integration",
+        "technique": "Boundary Value Analysis",
+        "category": "Negative",
+        "priority": "P0",
+        "preconditions": "Crossref mocked to time out on every call; alert client spied.",
+        "test_data": "Manuscript M-4003.",
+        "steps": [
+          "Trigger registration",
+          "Count attempts",
+          "Read DOI status and alert calls"
+        ],
+        "expected_result": "Exactly 5 attempts (no 6th); status DOI_REGISTRATION_FAILED; one alert emitted with manuscript id.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_five_failures_mark_failed_and_alert"
+      },
+      {
+        "ref": "TC10",
+        "title": "XML validation error is not retried and is surfaced",
+        "acceptance_criteria": [
+          "AC6"
+        ],
+        "test_type": "Integration",
+        "technique": "Equivalence Partitioning",
+        "category": "Negative",
+        "priority": "P1",
+        "preconditions": "Crossref mocked: status endpoint returns failure with message 'cvc-complex-type.2.4.a: Invalid content'.",
+        "test_data": "Manuscript M-4004.",
+        "steps": [
+          "Trigger registration and polling",
+          "Count deposit attempts",
+          "Read production-issues topic"
+        ],
+        "expected_result": "One deposit only; status DOI_REGISTRATION_FAILED with the Crossref message stored; one production task published containing manuscript id and message.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_validation_error_not_retried_and_surfaced"
+      },
+      {
+        "ref": "TC11",
+        "title": "Accepted manuscript's DOI registers in the Crossref test system",
+        "acceptance_criteria": [
+          "AC1",
+          "AC2",
+          "AC3"
+        ],
+        "test_type": "End-to-End",
+        "technique": "Happy Path",
+        "category": "Positive",
+        "priority": "P2",
+        "preconditions": "Staging environment wired to Crossref test deposit (test.crossref.org).",
+        "test_data": "New staging manuscript taken through to ACCEPTED.",
+        "steps": [
+          "Accept the manuscript in the editor UI",
+          "Wait for status REGISTERED",
+          "Query the Crossref test API for the DOI"
+        ],
+        "expected_result": "Crossref test API returns the DOI with matching title and authors.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_e2e_accepted_manuscript_doi_registered"
+      }
+    ]
+  },
+  "revision": 1,
+  "generated_at": "2026-12-22T00:03:53+00:00",
+  "generator": "claude-opus-5-5 (seed)",
+  "issue_fingerprint": "2befa89f4ea7c9dc",
+  "quality_warnings": [],
+  "review": {
+    "TC01": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC02": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC03": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC04": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC05": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC06": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC07": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC08": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC09": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC10": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC11": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    }
+  }
+}

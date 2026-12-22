@@ -1,0 +1,47 @@
+# Rebuilds the Excel Test Catalog from test-specs/ on every merge and publishes it
+# as a workflow artifact and as the asset of a rolling "test-catalog" release.
+name: Publish Test Catalog
+
+on:
+  push:
+    branches: [main]
+    paths: ["test-specs/**", "config/**", "src/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-test-catalog
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e .
+      - run: issue-test-agent validate
+      - run: issue-test-agent build-workbook
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-catalog
+          path: output/*.xlsx
+          retention-days: 90
+
+      - name: Update rolling release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! gh release view test-catalog >/dev/null 2>&1; then
+            gh release create test-catalog --title "Test Catalog (latest)" \
+              --notes "Rebuilt automatically from test-specs/ on every merge to main." --latest=false
+          fi
+          gh release upload test-catalog output/*.xlsx --clobber

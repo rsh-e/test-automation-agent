@@ -1,0 +1,360 @@
+{
+  "schema_version": "1.0",
+  "issue": {
+    "number": 7,
+    "title": "Rate limiting per API key on the public Content API",
+    "body": "A single text-mining client took down the Content API last week with ~4k rps.\n\nImplement rate limiting in api-gateway:\n- Limits by API-key tier: `standard` 100 requests/minute, `institutional` 1,000 requests/minute, `internal` unlimited.\n- Sliding-window algorithm in Redis so the limit holds across all gateway pods.\n- When exceeded return `429 Too Many Requests` with `Retry-After` (seconds) and the standard headers `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` on every response.\n- Requests without a key are limited by client IP at 20/minute.\n- If Redis is unavailable, fail open (allow traffic) but emit a metric + log at ERROR.\n- Gateway overhead from rate limiting should stay below 5 ms p99.",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/7",
+    "labels": [
+      "enhancement",
+      "api-gateway",
+      "security"
+    ],
+    "state": "open",
+    "author": "dev-bastion",
+    "updated_at": ""
+  },
+  "spec": {
+    "summary": "api-gateway enforces per-API-key rate limits on the public Content API using a Redis sliding window shared by all pods: standard 100/min, institutional 1,000/min, internal unlimited, and unauthenticated requests 20/min per client IP. Every response carries X-RateLimit-Limit/Remaining/Reset, and exceeded limits return 429 with Retry-After. If Redis is unavailable the gateway fails open, logs at ERROR and emits a metric. Rate limiting must add less than 5 ms at p99.",
+    "service": "api-gateway",
+    "issue_kind": "Non-Functional",
+    "risk": "High",
+    "risk_rationale": "Without limits a single client can take down the Content API for every customer (it already happened); a wrong limit blocks paying institutions.",
+    "assumptions": [
+      "The client IP for unauthenticated limits is taken from the last trusted proxy hop, not from a client-supplied X-Forwarded-For value.",
+      "Requests rejected with 429 do not count towards the window.",
+      "X-RateLimit-Reset is the number of seconds until a request slot frees up.",
+      "Load tests run against a staging gateway with 3 replicas and a Redis primary/replica pair."
+    ],
+    "open_questions": [
+      "Should rejected (429) requests count towards the window?",
+      "Is X-RateLimit-Reset an epoch timestamp or seconds remaining?",
+      "Do internal keys still receive X-RateLimit-* headers, and with what values?",
+      "What request rate is the 5 ms p99 overhead target measured at?"
+    ],
+    "out_of_scope": [
+      "API key issuance and revocation",
+      "Per-endpoint cost weighting",
+      "WAF / DDoS protection at the CDN"
+    ],
+    "acceptance_criteria": [
+      {
+        "ref": "AC1",
+        "title": "Tier limits are enforced",
+        "given": "an API key of tier standard, institutional or internal",
+        "when": "it sends requests within a rolling 60-second window",
+        "then": "requests above 100 (standard) or 1,000 (institutional) are rejected; internal keys are never rate-limited",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC2",
+        "title": "429 and rate-limit headers",
+        "given": "any Content API request",
+        "when": "the response is returned",
+        "then": "it carries X-RateLimit-Limit, X-RateLimit-Remaining and X-RateLimit-Reset; a rejected request gets 429 with an integer Retry-After in seconds",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC3",
+        "title": "Anonymous requests limited per IP",
+        "given": "requests without an API key",
+        "when": "one client IP sends more than 20 in a rolling minute",
+        "then": "the 21st and later requests receive 429",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC4",
+        "title": "Limits hold across all pods",
+        "given": "the gateway runs multiple replicas",
+        "when": "one key's requests are spread across replicas",
+        "then": "the combined count is limited as if there were one gateway",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC5",
+        "title": "Fail open when Redis is down",
+        "given": "Redis is unreachable",
+        "when": "requests arrive",
+        "then": "they are allowed, an ERROR log is written and metric gateway_ratelimit_backend_errors_total increases",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC6",
+        "title": "Latency overhead under 5 ms p99",
+        "given": "steady load on the gateway",
+        "when": "rate limiting is enabled versus disabled",
+        "then": "p99 latency increases by less than 5 ms",
+        "priority": "Should"
+      }
+    ],
+    "test_cases": [
+      {
+        "ref": "TC01",
+        "title": "Standard key: 100th request allowed, 101st rejected",
+        "acceptance_criteria": [
+          "AC1",
+          "AC2"
+        ],
+        "test_type": "API",
+        "technique": "Boundary Value Analysis",
+        "category": "Edge Case",
+        "priority": "P0",
+        "preconditions": "Gateway with Redis testcontainer; frozen clock; standard key K-STD.",
+        "test_data": "101 GET /v1/articles/10.55555/sf.2026.000123 within 10 seconds.",
+        "steps": [
+          "Send 100 requests",
+          "Send the 101st request"
+        ],
+        "expected_result": "Requests 1-100 return 200 with X-RateLimit-Remaining counting 99..0; request 101 returns 429 with Retry-After >= 1.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_standard_key_limit_100_per_minute"
+      },
+      {
+        "ref": "TC02",
+        "title": "Institutional key: 1,000th allowed, 1,001st rejected",
+        "acceptance_criteria": [
+          "AC1"
+        ],
+        "test_type": "API",
+        "technique": "Boundary Value Analysis",
+        "category": "Edge Case",
+        "priority": "P1",
+        "preconditions": "Institutional key K-INST.",
+        "test_data": "1,001 requests within 60 seconds.",
+        "steps": [
+          "Send 1,000 requests",
+          "Send request 1,001"
+        ],
+        "expected_result": "1,000th returns 200; 1,001st returns 429.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_institutional_key_limit_1000_per_minute"
+      },
+      {
+        "ref": "TC03",
+        "title": "Internal key is never limited",
+        "acceptance_criteria": [
+          "AC1"
+        ],
+        "test_type": "API",
+        "technique": "Equivalence Partitioning",
+        "category": "Positive",
+        "priority": "P2",
+        "preconditions": "Internal key K-INT.",
+        "test_data": "5,000 requests within 60 seconds.",
+        "steps": [
+          "Send the requests"
+        ],
+        "expected_result": "No 429 responses.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_internal_key_is_not_rate_limited"
+      },
+      {
+        "ref": "TC04",
+        "title": "429 response honours Retry-After",
+        "acceptance_criteria": [
+          "AC2"
+        ],
+        "test_type": "API",
+        "technique": "State Transition",
+        "category": "Negative",
+        "priority": "P0",
+        "preconditions": "Standard key already at 100 requests; controllable clock.",
+        "test_data": "One extra request; clock advanced by the returned Retry-After value.",
+        "steps": [
+          "Send request (expect 429)",
+          "Advance clock by Retry-After seconds",
+          "Send request again"
+        ],
+        "expected_result": "First: 429, JSON error code RATE_LIMIT_EXCEEDED, integer Retry-After; after waiting, request returns 200.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_429_retry_after_is_honoured"
+      },
+      {
+        "ref": "TC05",
+        "title": "Sliding window does not reset on minute boundaries",
+        "acceptance_criteria": [
+          "AC1"
+        ],
+        "test_type": "Unit",
+        "technique": "State Transition",
+        "category": "Edge Case",
+        "priority": "P1",
+        "preconditions": "SlidingWindowLimiter with fake clock and fakeredis.",
+        "test_data": "100 requests at t=00:50; one request at t=01:10; one at t=01:51.",
+        "steps": [
+          "Record requests at each time"
+        ],
+        "expected_result": "Request at 01:10 is rejected (window still holds 100); request at 01:51 is allowed.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_sliding_window_does_not_reset_at_minute_boundary"
+      },
+      {
+        "ref": "TC06",
+        "title": "Unauthenticated limit per IP",
+        "acceptance_criteria": [
+          "AC3"
+        ],
+        "test_type": "Security",
+        "technique": "Boundary Value Analysis",
+        "category": "Negative",
+        "priority": "P1",
+        "preconditions": "No API key; two client IPs 203.0.113.10 and 203.0.113.11 via trusted proxy.",
+        "test_data": "21 requests from .10, then 1 from .11.",
+        "steps": [
+          "Send the requests"
+        ],
+        "expected_result": ".10: 20 allowed, 21st 429; .11 request allowed.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_unauthenticated_limit_20_per_ip"
+      },
+      {
+        "ref": "TC07",
+        "title": "Spoofed X-Forwarded-For does not bypass the IP limit",
+        "acceptance_criteria": [
+          "AC3"
+        ],
+        "test_type": "Security",
+        "technique": "Error Guessing",
+        "category": "Negative",
+        "priority": "P1",
+        "preconditions": "Client 203.0.113.10 already at 20 requests.",
+        "test_data": "Request with header X-Forwarded-For: 198.51.100.77 set by the client.",
+        "steps": [
+          "Send the request"
+        ],
+        "expected_result": "429; the limiter keys on the trusted-proxy client IP 203.0.113.10.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_spoofed_x_forwarded_for_does_not_bypass_limit"
+      },
+      {
+        "ref": "TC08",
+        "title": "Limit holds across three gateway replicas",
+        "acceptance_criteria": [
+          "AC4"
+        ],
+        "test_type": "Integration",
+        "technique": "Happy Path",
+        "category": "Positive",
+        "priority": "P0",
+        "preconditions": "3 gateway containers sharing one Redis; round-robin load balancer.",
+        "test_data": "Standard key; 101 requests spread evenly.",
+        "steps": [
+          "Send 101 requests through the load balancer"
+        ],
+        "expected_result": "Exactly 100 succeed and 1 receives 429 in total.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_rate_limit_shared_across_replicas"
+      },
+      {
+        "ref": "TC09",
+        "title": "Redis outage fails open with ERROR log and metric",
+        "acceptance_criteria": [
+          "AC5"
+        ],
+        "test_type": "Integration",
+        "technique": "Error Guessing",
+        "category": "Edge Case",
+        "priority": "P1",
+        "preconditions": "Gateway running; Redis container paused.",
+        "test_data": "Standard key; 150 requests.",
+        "steps": [
+          "Pause Redis",
+          "Send 150 requests",
+          "Read logs and /metrics",
+          "Unpause Redis and send 1 request"
+        ],
+        "expected_result": "All 150 succeed; ERROR log entries 'rate limit backend unavailable'; gateway_ratelimit_backend_errors_total >= 1; after Redis returns, headers are present again.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_redis_outage_fails_open"
+      },
+      {
+        "ref": "TC10",
+        "title": "Rate limiting adds under 5 ms at p99",
+        "acceptance_criteria": [
+          "AC6"
+        ],
+        "test_type": "Performance",
+        "technique": "Happy Path",
+        "category": "Positive",
+        "priority": "P1",
+        "preconditions": "Staging gateway, 3 replicas; baseline run with limiter disabled.",
+        "test_data": "Locust: 2,000 rps for 10 minutes spread over 500 institutional keys.",
+        "steps": [
+          "Run baseline with limiter disabled",
+          "Run with limiter enabled",
+          "Compare p99 latency"
+        ],
+        "expected_result": "p99(enabled) - p99(disabled) < 5 ms; error rate < 0.1%.",
+        "automation": "Automate - load (Locust)",
+        "pytest_name": "test_rate_limit_latency_overhead_p99"
+      }
+    ]
+  },
+  "revision": 1,
+  "generated_at": "2026-12-22T00:03:53+00:00",
+  "generator": "claude-opus-5-5 (seed)",
+  "issue_fingerprint": "90fdb74c46fdbea2",
+  "quality_warnings": [],
+  "review": {
+    "TC01": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC02": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC03": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC04": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC05": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC06": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC07": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC08": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC09": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC10": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    }
+  }
+}

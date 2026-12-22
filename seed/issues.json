@@ -1,0 +1,98 @@
+[
+  {
+    "number": 1,
+    "title": "Manuscript file upload with format validation and malware scanning",
+    "labels": ["enhancement", "submission-service", "priority:high"],
+    "author": "priya-atlas",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/1",
+    "body": "## Context\nAuthors currently email large files to editorial offices. We need a first-class upload endpoint in submission-service.\n\n## Requirements\n- `POST /v1/manuscripts/{manuscript_id}/files` (multipart) for a manuscript in `DRAFT` or `REVISION_REQUESTED` state.\n- Allowed types: PDF, DOCX, LaTeX source as ZIP. Detect type from file content (magic bytes), not the extension.\n- Max size 100 MB per file; max 20 files per manuscript.\n- Store in S3 bucket `sf-manuscripts` under `{manuscript_id}/{file_id}`, with SHA-256 checksum recorded.\n- Every file is scanned for malware asynchronously (ClamAV sidecar). Until the scan completes the file status is `PENDING_SCAN`; infected files go to `QUARANTINED` and are never downloadable; clean files become `AVAILABLE`.\n- Uploading the same file (same checksum) twice to the same manuscript should not create a duplicate.\n- Only authors on the manuscript can upload.\n\n## Notes\nZIP bombs have hit a competitor; please make sure we're protected."
+  },
+  {
+    "number": 2,
+    "title": "Validate author ORCID iDs at submission",
+    "labels": ["enhancement", "metadata-service"],
+    "author": "tom-codex",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/2",
+    "body": "Funders (e.g. Wellcome, UKRI) now require ORCID iDs for corresponding authors.\n\n- ORCID iD format: `0000-0002-1825-0097` (16 characters in 4 groups, last char may be `X`). Accept with or without the `https://orcid.org/` prefix and store normalised as the bare iD.\n- Validate the checksum (ISO 7064 MOD 11-2).\n- Verify the iD exists via the ORCID public API (`GET https://pub.orcid.org/v3.0/{id}/person`). If ORCID is down, don't block the submission — mark the iD `UNVERIFIED` and retry later.\n- Corresponding author MUST have an ORCID iD to submit; co-authors optional.\n- The same ORCID iD cannot appear twice on one author list.\n\nMetadata-service exposes `POST /v1/orcid/validate`; submission-service calls it on submit."
+  },
+  {
+    "number": 3,
+    "title": "Conflict-of-interest screening when assigning reviewers",
+    "labels": ["enhancement", "peer-review-service", "editorial-integrity"],
+    "author": "amara-minerva",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/3",
+    "body": "Editors keep inviting reviewers who are conflicted. COPE guidance says we need to screen automatically.\n\nA reviewer is **conflicted** with a manuscript when any of these is true:\n1. Reviewer shares a current institution (by ROR ID) with any author.\n2. Reviewer co-authored a paper with any author in the last 36 months (we have co-authorship data from our publications DB).\n3. Reviewer is on the author's \"opposed reviewers\" list.\n4. Reviewer is an author of the manuscript (yes this has happened).\n\nBehaviour:\n- Conflicted reviewers are hidden from the suggestion list by default and the invite API rejects them with a reason code.\n- An editor-in-chief (not a handling editor) can override rules 1 and 2 with a written justification (min 20 chars). Rules 3 and 4 can never be overridden.\n- Every override is written to the audit log (who, when, reason, rule)."
+  },
+  {
+    "number": 4,
+    "title": "Register DOIs with Crossref when an article is accepted",
+    "labels": ["enhancement", "metadata-service", "priority:high"],
+    "author": "tom-codex",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/4",
+    "body": "When a manuscript transitions to `ACCEPTED`, metadata-service must mint and register a DOI.\n\n- DOI pattern: `10.55555/sf.{yyyy}.{6-digit sequence}` e.g. `10.55555/sf.2026.000123`. Sequence resets each calendar year.\n- Build Crossref deposit XML (schema 5.3.1) with title, authors (with ORCID where verified), journal, licence, abstract.\n- POST to the Crossref deposit API. Crossref processes deposits asynchronously, so poll the submission status until success/failure.\n- Must be idempotent: if the ACCEPTED event is delivered twice we must not mint two DOIs.\n- Retry transient failures (5xx, timeouts) with exponential backoff up to 5 attempts; after that raise an alert and set status `DOI_REGISTRATION_FAILED`.\n- Crossref XML validation errors are not retried; surface them to the production team."
+  },
+  {
+    "number": 5,
+    "title": "[Bug] Retracted articles show in search results without any retraction notice",
+    "labels": ["bug", "search-service", "severity:critical"],
+    "author": "lena-lumen",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/5",
+    "body": "**Describe the bug**\nArticle 10.55555/sf.2024.000871 was retracted last month, but it still appears as a normal result when you search \"graphene supercapacitor\". No badge, no link to the retraction notice. A journalist flagged this on social media.\n\n**To reproduce**\n1. Search `graphene supercapacitor` on the site or via `GET /v1/search?q=graphene+supercapacitor`\n2. Result #2 is the retracted article, `status` field says `PUBLISHED`.\n\n**Expected**\nRetracted articles stay findable (COPE says don't delete them) but must be clearly marked RETRACTED with a link to the retraction notice, and shouldn't rank above non-retracted results with similar relevance.\n\n**Notes**\nI think search-service ignores the `ArticleRetracted` event — the index document is never updated after first publication."
+  },
+  {
+    "number": 6,
+    "title": "Similarity check thresholds should gate manuscripts for editor review",
+    "labels": ["enhancement", "research-integrity-service"],
+    "author": "kofi-sentinel",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/6",
+    "body": "After submission, research-integrity-service sends the manuscript to the similarity provider and gets back an overall similarity % and per-source matches.\n\nPlease implement gating rules:\n- Overall similarity > 30% **or** any single source > 10% → flag `SIMILARITY_REVIEW_REQUIRED`, editor must acknowledge before sending to reviewers.\n- Exclude bibliography and quoted text from the calculation (provider supports these as request options).\n- Matches against the author's own preprint (same DOI as declared in the submission's preprint field) are excluded from the single-source rule.\n- If the provider hasn't responded within 15 minutes, mark `SIMILARITY_CHECK_PENDING` and retry; the manuscript can't go to reviewers in that state.\n- Integrity report stored and visible to editors only, never to authors or reviewers."
+  },
+  {
+    "number": 7,
+    "title": "Rate limiting per API key on the public Content API",
+    "labels": ["enhancement", "api-gateway", "security"],
+    "author": "dev-bastion",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/7",
+    "body": "A single text-mining client took down the Content API last week with ~4k rps.\n\nImplement rate limiting in api-gateway:\n- Limits by API-key tier: `standard` 100 requests/minute, `institutional` 1,000 requests/minute, `internal` unlimited.\n- Sliding-window algorithm in Redis so the limit holds across all gateway pods.\n- When exceeded return `429 Too Many Requests` with `Retry-After` (seconds) and the standard headers `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` on every response.\n- Requests without a key are limited by client IP at 20/minute.\n- If Redis is unavailable, fail open (allow traffic) but emit a metric + log at ERROR.\n- Gateway overhead from rate limiting should stay below 5 ms p99."
+  },
+  {
+    "number": 8,
+    "title": "[Bug] Author names with accents are garbled in JATS XML export",
+    "labels": ["bug", "metadata-service"],
+    "author": "ines-nova",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/8",
+    "body": "Indexers (PubMed Central) rejected our JATS feed because of mojibake.\n\nExample: author `José Müller-Łukasiewicz` comes out as `JosÃ© MÃ¼ller-Å\\x81ukasiewicz` in `<surname>`/`<given-names>`.\n\nAlso saw `Nguyễn Thị Minh Khai` broken. Probably the XML is being encoded as latin-1 somewhere and the declaration says UTF-8.\n\nEndpoint: `GET /v1/articles/{doi}/jats`"
+  },
+  {
+    "number": 9,
+    "title": "APC calculation with Research4Life waivers and institutional agreements",
+    "labels": ["enhancement", "billing-service", "priority:high"],
+    "author": "sam-ledger",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/9",
+    "body": "Implement `POST /v1/apc/quote` for accepted open-access articles.\n\nRules (apply in this order):\n1. Base APC is per journal, stored in USD (e.g. ScholarFlow Materials: USD 3,200).\n2. If the corresponding author's institution has an active institutional OA agreement, the APC is fully covered by the institution (author pays 0) — the institution is invoiced instead.\n3. Otherwise apply Research4Life waivers by the corresponding author's country: Group A → 100% waiver, Group B → 50% discount.\n4. Convert to the author's chosen currency (USD, EUR, GBP) using the daily ECB rate captured at quote time; round half-up to 2 decimals.\n5. Add VAT where applicable (EU individual authors without a VAT number pay their country's VAT rate; institutions with a valid VAT ID are reverse-charged).\n\nQuotes are valid for 30 days. The quote response should break down every line (base, waiver/discount, conversion rate, VAT)."
+  },
+  {
+    "number": 10,
+    "title": "GDPR right to erasure for reviewer personal data",
+    "labels": ["compliance", "peer-review-service", "gdpr"],
+    "author": "dpo-office",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/10",
+    "body": "Legal requirement (GDPR Art. 17). Reviewers can request deletion of their personal data.\n\n- Erasure requests come in through the privacy portal and land on `POST /internal/v1/reviewers/{reviewer_id}/erasure`.\n- Complete within 30 days of the request (target: automated within 24h).\n- Remove/anonymise: name, email, affiliation, ORCID, IP addresses in access logs older than the request, and the reviewer from suggestion indexes.\n- Keep the review reports themselves for the scientific record, but pseudonymise them (\"Reviewer 2\") — the editor decision letters must still make sense.\n- If the reviewer is involved in an open misconduct investigation (legal hold), defer erasure and notify the DPO.\n- Keep a minimal erasure audit record (request id, timestamps, outcome) with no personal data.\n- Erasure must propagate to search-service and the analytics warehouse via an event."
+  },
+  {
+    "number": 11,
+    "title": "Publish ManuscriptStatusChanged events to Kafka via transactional outbox",
+    "labels": ["enhancement", "submission-service", "architecture"],
+    "author": "priya-atlas",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/11",
+    "body": "Downstream services (peer-review, integrity, metadata, billing) poll our DB. Replace with events.\n\n- On every manuscript state transition, publish `ManuscriptStatusChanged` to topic `manuscripts.status.v1`.\n- Avro schema registered in Schema Registry with BACKWARD compatibility. Fields: `event_id` (UUID), `manuscript_id`, `previous_status`, `new_status`, `occurred_at` (UTC, ms precision), `actor_id`, `correlation_id`.\n- Use the transactional outbox pattern: the event row is written in the same DB transaction as the state change; a relay publishes it. No event without a committed state change, and no committed change without an event.\n- Partition key = `manuscript_id` so consumers see events for one manuscript in order.\n- Delivery is at-least-once; document that consumers must de-duplicate on `event_id`.\n- Outbox relay lag alert if > 60 s."
+  },
+  {
+    "number": 12,
+    "title": "Enforce embargo periods on full-text access",
+    "labels": ["enhancement", "content-delivery-service"],
+    "author": "ines-nova",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/12",
+    "body": "Some subscription articles have an embargo before the author accepted manuscript (AAM) can be freely available (green OA).\n\n- Abstract, title, authors and references are always public.\n- Before the embargo end date: full text (HTML + PDF) only for users with an entitlement (personal subscription or institutional IP range / SSO). Others get `403` with a paywall payload listing purchase options.\n- On/after the embargo end date (00:00 UTC on that date): the AAM version becomes publicly accessible under CC BY-NC; the version of record stays entitlement-only.\n- Gold OA articles are never embargoed.\n- Default embargo 12 months from publication date; journals can configure 0–24 months.\n- Cache headers must not let a CDN serve entitled content to unentitled users."
+  }
+]

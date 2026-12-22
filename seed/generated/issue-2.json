@@ -1,0 +1,272 @@
+{
+  "summary": "metadata-service provides POST /v1/orcid/validate, which submission-service calls at submit time. An ORCID iD is accepted bare or with the https://orcid.org/ prefix and stored as the bare iD; its ISO 7064 MOD 11-2 checksum is validated and its existence checked against the ORCID public API. If ORCID is unavailable the iD is stored UNVERIFIED and re-checked later without blocking submission. The corresponding author must have an ORCID iD, and an iD may not appear twice on one author list.",
+  "service": "metadata-service",
+  "issue_kind": "Feature",
+  "risk": "Medium",
+  "risk_rationale": "Bad iDs break funder compliance and author attribution, but there is a manual correction path and outages are explicitly non-blocking.",
+  "assumptions": [
+    "Error responses use 422 with machine-readable codes INVALID_ORCID_FORMAT, INVALID_ORCID_CHECKSUM, ORCID_NOT_FOUND, CORRESPONDING_AUTHOR_ORCID_REQUIRED and DUPLICATE_ORCID.",
+    "ORCID API calls time out after 5 seconds.",
+    "An UNVERIFIED iD that passes checksum validation is allowed for the corresponding author."
+  ],
+  "open_questions": [
+    "Should http://orcid.org/ and orcid.org/ (no scheme) prefixes also be accepted?",
+    "Should a lowercase checksum 'x' be normalised to 'X' or rejected?",
+    "What is the re-verification schedule and maximum number of attempts for UNVERIFIED iDs?",
+    "What happens to a submission whose UNVERIFIED iD is later found not to exist?"
+  ],
+  "out_of_scope": [
+    "ORCID OAuth sign-in / authenticated iD collection",
+    "Pushing works to ORCID records"
+  ],
+  "acceptance_criteria": [
+    {
+      "ref": "AC1",
+      "title": "Accepted forms are normalised",
+      "given": "an author supplies an ORCID iD",
+      "when": "the value is 0000-0002-1825-0097 or https://orcid.org/0000-0002-1825-0097",
+      "then": "validation succeeds and the stored value is exactly 0000-0002-1825-0097",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC2",
+      "title": "Format and checksum are enforced",
+      "given": "an ORCID iD with a wrong shape or a failing MOD 11-2 checksum",
+      "when": "it is validated",
+      "then": "the API returns 422 with INVALID_ORCID_FORMAT or INVALID_ORCID_CHECKSUM and the ORCID API is not called",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC3",
+      "title": "Existence is verified with ORCID",
+      "given": "a well-formed iD with a valid checksum",
+      "when": "the ORCID public API returns 200 or 404 for /v3.0/{id}/person",
+      "then": "the iD is marked VERIFIED on 200, and the API returns 422 ORCID_NOT_FOUND on 404",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC4",
+      "title": "ORCID outages do not block submission",
+      "given": "the ORCID API times out or returns 5xx",
+      "when": "a manuscript is submitted",
+      "then": "the submission succeeds, the iD is stored with status UNVERIFIED, and a re-verification job is scheduled",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC5",
+      "title": "Corresponding author requires an ORCID iD",
+      "given": "a manuscript ready for submission",
+      "when": "the corresponding author has no ORCID iD",
+      "then": "submission is rejected with 422 CORRESPONDING_AUTHOR_ORCID_REQUIRED; co-authors without an iD do not block submission",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC6",
+      "title": "No duplicate iDs on one author list",
+      "given": "an author list",
+      "when": "two authors carry the same iD (in any accepted form)",
+      "then": "submission is rejected with 422 DUPLICATE_ORCID naming both author positions",
+      "priority": "Should"
+    }
+  ],
+  "test_cases": [
+    {
+      "ref": "TC01",
+      "title": "Checksum accepts valid iDs including X check digit",
+      "acceptance_criteria": [
+        "AC2"
+      ],
+      "test_type": "Unit",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P0",
+      "preconditions": "None (pure function orcid.validate_checksum).",
+      "test_data": "0000-0002-1825-0097, 0000-0001-5109-3700, 0000-0002-1694-233X.",
+      "steps": [
+        "Call validate_checksum for each iD"
+      ],
+      "expected_result": "Returns True for all three.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_orcid_checksum_accepts_valid_ids"
+    },
+    {
+      "ref": "TC02",
+      "title": "Checksum rejects a single changed digit and transposed digits",
+      "acceptance_criteria": [
+        "AC2"
+      ],
+      "test_type": "Unit",
+      "technique": "Error Guessing",
+      "category": "Negative",
+      "priority": "P0",
+      "preconditions": "None.",
+      "test_data": "0000-0002-1825-0098 (last digit changed); 0000-0002-1825-0079 (transposition); 0000-0002-1694-2330 (X replaced by 0).",
+      "steps": [
+        "Call validate_checksum for each iD"
+      ],
+      "expected_result": "Returns False for all three.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_orcid_checksum_rejects_altered_ids"
+    },
+    {
+      "ref": "TC03",
+      "title": "Malformed iDs fail format validation before checksum",
+      "acceptance_criteria": [
+        "AC2"
+      ],
+      "test_type": "Unit",
+      "technique": "Boundary Value Analysis",
+      "category": "Negative",
+      "priority": "P1",
+      "preconditions": "None.",
+      "test_data": "15 digits 0000-0002-1825-009; 17 chars 0000-0002-1825-00971; no hyphens 0000000218250097; letter in body 0000-000A-1825-0097; empty string.",
+      "steps": [
+        "Call orcid.parse for each value"
+      ],
+      "expected_result": "Each raises InvalidOrcidFormat (code INVALID_ORCID_FORMAT) and the checksum routine is never invoked.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_orcid_parse_rejects_malformed_ids"
+    },
+    {
+      "ref": "TC04",
+      "title": "Prefixed iD is normalised to the bare form",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Unit",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "None.",
+      "test_data": "https://orcid.org/0000-0002-1825-0097 and 0000-0002-1825-0097.",
+      "steps": [
+        "Call orcid.parse for each value"
+      ],
+      "expected_result": "Both return '0000-0002-1825-0097'.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_orcid_prefixed_id_is_normalised"
+    },
+    {
+      "ref": "TC05",
+      "title": "Existing iD is marked VERIFIED",
+      "acceptance_criteria": [
+        "AC3"
+      ],
+      "test_type": "Integration",
+      "technique": "Happy Path",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "metadata-service running; ORCID API mocked with respx.",
+      "test_data": "iD 0000-0002-1825-0097; mock GET https://pub.orcid.org/v3.0/0000-0002-1825-0097/person -> 200 with person JSON.",
+      "steps": [
+        "POST /v1/orcid/validate {\"orcid\": \"0000-0002-1825-0097\"}",
+        "Inspect the mock call log"
+      ],
+      "expected_result": "200 with {\"orcid\": \"0000-0002-1825-0097\", \"status\": \"VERIFIED\"}; exactly one call made to the ORCID API with Accept: application/json.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_validate_existing_orcid_marks_verified"
+    },
+    {
+      "ref": "TC06",
+      "title": "Unknown iD returns ORCID_NOT_FOUND",
+      "acceptance_criteria": [
+        "AC3"
+      ],
+      "test_type": "API",
+      "technique": "Equivalence Partitioning",
+      "category": "Negative",
+      "priority": "P1",
+      "preconditions": "ORCID API mocked.",
+      "test_data": "Checksum-valid iD 0000-0001-5109-3700; mock returns 404.",
+      "steps": [
+        "POST /v1/orcid/validate with the iD"
+      ],
+      "expected_result": "422 with code ORCID_NOT_FOUND.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_validate_unknown_orcid_returns_not_found"
+    },
+    {
+      "ref": "TC07",
+      "title": "ORCID timeout or 503 stores UNVERIFIED and schedules re-verification",
+      "acceptance_criteria": [
+        "AC4"
+      ],
+      "test_type": "Integration",
+      "technique": "Error Guessing",
+      "category": "Edge Case",
+      "priority": "P0",
+      "preconditions": "submission-service and metadata-service running; ORCID API mocked; job queue observable.",
+      "test_data": "Corresponding author iD 0000-0002-1825-0097; mock scenarios: 503, connection timeout after 5 s.",
+      "steps": [
+        "Submit manuscript M-2001 under each mock scenario",
+        "Read the stored author iD status",
+        "Inspect the job queue"
+      ],
+      "expected_result": "Submission returns 201/SUBMITTED in both scenarios; iD status is UNVERIFIED; one re-verification job is queued per iD.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_orcid_outage_stores_unverified_and_does_not_block"
+    },
+    {
+      "ref": "TC08",
+      "title": "Corresponding author without an iD blocks submission; co-author does not",
+      "acceptance_criteria": [
+        "AC5"
+      ],
+      "test_type": "API",
+      "technique": "Decision Table",
+      "category": "Negative",
+      "priority": "P0",
+      "preconditions": "Manuscript with two authors; ORCID API mocked to 200.",
+      "test_data": "Combinations: corresponding has iD / co-author has iD = (Y,Y), (Y,N), (N,Y), (N,N).",
+      "steps": [
+        "Submit the manuscript for each combination"
+      ],
+      "expected_result": "(Y,Y) and (Y,N) are accepted; (N,Y) and (N,N) return 422 CORRESPONDING_AUTHOR_ORCID_REQUIRED.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_corresponding_author_orcid_required_decision_table"
+    },
+    {
+      "ref": "TC09",
+      "title": "Duplicate iD in different forms is detected after normalisation",
+      "acceptance_criteria": [
+        "AC6",
+        "AC1"
+      ],
+      "test_type": "API",
+      "technique": "Error Guessing",
+      "category": "Edge Case",
+      "priority": "P1",
+      "preconditions": "Manuscript with three authors.",
+      "test_data": "Author 1: 0000-0002-1825-0097; author 3: https://orcid.org/0000-0002-1825-0097.",
+      "steps": [
+        "Submit the manuscript"
+      ],
+      "expected_result": "422 DUPLICATE_ORCID referencing author positions 1 and 3.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_duplicate_orcid_detected_after_normalisation"
+    },
+    {
+      "ref": "TC10",
+      "title": "Consumer contract between submission-service and /v1/orcid/validate",
+      "acceptance_criteria": [
+        "AC1",
+        "AC3",
+        "AC4"
+      ],
+      "test_type": "Contract",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P2",
+      "preconditions": "Pact broker available; submission-service is the consumer.",
+      "test_data": "Interactions: VERIFIED, UNVERIFIED, 422 INVALID_ORCID_CHECKSUM, 422 ORCID_NOT_FOUND.",
+      "steps": [
+        "Run the consumer Pact tests in submission-service",
+        "Publish the pact",
+        "Verify the provider in metadata-service CI"
+      ],
+      "expected_result": "Provider verification passes for all four interactions; a change to the response shape fails the provider build.",
+      "automation": "Automate - contract (Pact)",
+      "pytest_name": "test_orcid_validate_contract"
+    }
+  ]
+}

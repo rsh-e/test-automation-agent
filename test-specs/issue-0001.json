@@ -1,0 +1,421 @@
+{
+  "schema_version": "1.0",
+  "issue": {
+    "number": 1,
+    "title": "Manuscript file upload with format validation and malware scanning",
+    "body": "## Context\nAuthors currently email large files to editorial offices. We need a first-class upload endpoint in submission-service.\n\n## Requirements\n- `POST /v1/manuscripts/{manuscript_id}/files` (multipart) for a manuscript in `DRAFT` or `REVISION_REQUESTED` state.\n- Allowed types: PDF, DOCX, LaTeX source as ZIP. Detect type from file content (magic bytes), not the extension.\n- Max size 100 MB per file; max 20 files per manuscript.\n- Store in S3 bucket `sf-manuscripts` under `{manuscript_id}/{file_id}`, with SHA-256 checksum recorded.\n- Every file is scanned for malware asynchronously (ClamAV sidecar). Until the scan completes the file status is `PENDING_SCAN`; infected files go to `QUARANTINED` and are never downloadable; clean files become `AVAILABLE`.\n- Uploading the same file (same checksum) twice to the same manuscript should not create a duplicate.\n- Only authors on the manuscript can upload.\n\n## Notes\nZIP bombs have hit a competitor; please make sure we're protected.",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/1",
+    "labels": [
+      "enhancement",
+      "submission-service",
+      "priority:high"
+    ],
+    "state": "open",
+    "author": "priya-atlas",
+    "updated_at": ""
+  },
+  "spec": {
+    "summary": "submission-service exposes POST /v1/manuscripts/{manuscript_id}/files so authors can upload PDF, DOCX or LaTeX-ZIP files (type detected from content, max 100 MB each, max 20 per manuscript) to manuscripts in DRAFT or REVISION_REQUESTED. Files are stored in S3 with a SHA-256 checksum, deduplicated by checksum, and scanned asynchronously for malware: PENDING_SCAN until scanned, then AVAILABLE or QUARANTINED. Only authors of the manuscript may upload, and archive bombs must not exhaust resources.",
+    "service": "submission-service",
+    "issue_kind": "Feature",
+    "risk": "High",
+    "risk_rationale": "Accepts untrusted files from the internet: a gap in type checking, malware quarantine or archive-bomb protection is a direct security exposure for editors and reviewers who download the files.",
+    "assumptions": [
+      "100 MB is interpreted as 100 MiB (104,857,600 bytes) for boundary tests.",
+      "DOCX is recognised as a ZIP container holding [Content_Types].xml and word/document.xml; LaTeX ZIP is any other ZIP containing at least one .tex file.",
+      "Authentication uses the platform JWT; the 'author' relationship comes from the manuscript's author list.",
+      "Duplicate detection is scoped to one manuscript; the same file may be uploaded to different manuscripts."
+    ],
+    "open_questions": [
+      "Is the 100 MB limit decimal (100,000,000 bytes) or binary (104,857,600 bytes)?",
+      "What expanded-size and compression-ratio limits define an archive bomb (e.g. 1 GB expanded or ratio > 100:1)?",
+      "How long may a file stay PENDING_SCAN, and how many scan retries happen before an alert?",
+      "Does a quarantined file count towards the 20-file limit, and should re-uploading a quarantined file's checksum be rejected outright?",
+      "Should the uploading author be notified when a file is quarantined?"
+    ],
+    "out_of_scope": [
+      "Upload UI in the author portal",
+      "Resumable / chunked uploads",
+      "Detection accuracy of the ClamAV signature set"
+    ],
+    "acceptance_criteria": [
+      {
+        "ref": "AC1",
+        "title": "Valid file is stored with checksum",
+        "given": "an author of manuscript M-1001 in DRAFT state",
+        "when": "they upload a valid PDF, DOCX or LaTeX ZIP of at most 100 MB",
+        "then": "the API returns 201 with file_id and status PENDING_SCAN, the object exists at s3://sf-manuscripts/M-1001/{file_id}, and its SHA-256 checksum is recorded",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC2",
+        "title": "Type and size limits enforced by content",
+        "given": "an author of a DRAFT manuscript",
+        "when": "they upload a file whose magic bytes are not PDF/DOCX/ZIP (whatever its extension), a file over 100 MB, or a 21st file",
+        "then": "the API returns 415 UNSUPPORTED_FILE_TYPE, 413 FILE_TOO_LARGE or 409 FILE_LIMIT_REACHED respectively and nothing is written to S3",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC3",
+        "title": "Malware scan drives file status",
+        "given": "a file in PENDING_SCAN",
+        "when": "the scan completes",
+        "then": "a clean file becomes AVAILABLE and downloadable; an infected file becomes QUARANTINED and every download attempt is refused; until a verdict exists the file is not downloadable",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC4",
+        "title": "Duplicate upload is idempotent",
+        "given": "a file with checksum X already uploaded to manuscript M-1001",
+        "when": "the same file is uploaded to M-1001 again",
+        "then": "the API returns 200 with the existing file_id and no new S3 object or file record is created",
+        "priority": "Should"
+      },
+      {
+        "ref": "AC5",
+        "title": "Only authors, only in editable states",
+        "given": "a manuscript and a caller",
+        "when": "the caller is not an author, or the manuscript is not in DRAFT or REVISION_REQUESTED",
+        "then": "the API returns 403 NOT_MANUSCRIPT_AUTHOR or 409 MANUSCRIPT_NOT_EDITABLE and nothing is stored",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC6",
+        "title": "Archive bombs are contained",
+        "given": "a ZIP upload whose decompressed size is orders of magnitude larger than the upload",
+        "when": "the service inspects the archive",
+        "then": "the file is rejected or quarantined without the service exceeding its memory/disk limits, and other uploads continue to be served",
+        "priority": "Must"
+      }
+    ],
+    "test_cases": [
+      {
+        "ref": "TC01",
+        "title": "Upload a valid PDF to a DRAFT manuscript returns 201 PENDING_SCAN and stores it with SHA-256",
+        "acceptance_criteria": [
+          "AC1"
+        ],
+        "test_type": "API",
+        "technique": "Happy Path",
+        "category": "Positive",
+        "priority": "P0",
+        "preconditions": "Manuscript M-1001 in DRAFT; caller is author A-1; S3 mocked with moto; scan queue stubbed.",
+        "test_data": "manuscript.pdf, 2,457,600 bytes, starts with %PDF-1.7; expected SHA-256 precomputed in fixture.",
+        "steps": [
+          "POST /v1/manuscripts/M-1001/files with manuscript.pdf as A-1",
+          "Read the response body",
+          "Read the S3 object at sf-manuscripts/M-1001/{file_id}",
+          "Read the file record from the database"
+        ],
+        "expected_result": "201; status=PENDING_SCAN; S3 object bytes equal the upload; stored sha256 equals the precomputed value; one scan job enqueued.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_upload_valid_pdf_returns_201_pending_scan"
+      },
+      {
+        "ref": "TC02",
+        "title": "Each allowed file type is accepted when detected by content",
+        "acceptance_criteria": [
+          "AC1"
+        ],
+        "test_type": "API",
+        "technique": "Equivalence Partitioning",
+        "category": "Positive",
+        "priority": "P1",
+        "preconditions": "Manuscript M-1001 in DRAFT; caller is an author.",
+        "test_data": "paper.pdf (%PDF magic); paper.docx (ZIP with word/document.xml); source.zip (ZIP with main.tex and figures/); a genuine PDF named paper.docx.",
+        "steps": [
+          "Upload each fixture in a parametrised test",
+          "Record the detected media type stored on each file record"
+        ],
+        "expected_result": "All four return 201; stored media types are application/pdf, application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/zip, application/pdf (the misnamed PDF is classified by content).",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_upload_accepts_allowed_types_detected_by_content"
+      },
+      {
+        "ref": "TC03",
+        "title": "Disallowed content is rejected even with an allowed extension",
+        "acceptance_criteria": [
+          "AC2"
+        ],
+        "test_type": "Security",
+        "technique": "Error Guessing",
+        "category": "Negative",
+        "priority": "P0",
+        "preconditions": "Manuscript M-1001 in DRAFT; caller is an author.",
+        "test_data": "Windows PE executable renamed thesis.pdf (MZ magic); PNG renamed figure.docx; empty 0-byte file named empty.pdf; HTML file with <script> named paper.pdf.",
+        "steps": [
+          "Upload each fixture",
+          "List objects under sf-manuscripts/M-1001/"
+        ],
+        "expected_result": "Each returns 415 UNSUPPORTED_FILE_TYPE; no S3 objects and no file records are created.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_upload_rejects_disallowed_content_regardless_of_extension"
+      },
+      {
+        "ref": "TC04",
+        "title": "File size boundary at 100 MB",
+        "acceptance_criteria": [
+          "AC2"
+        ],
+        "test_type": "API",
+        "technique": "Boundary Value Analysis",
+        "category": "Edge Case",
+        "priority": "P1",
+        "preconditions": "Manuscript M-1001 in DRAFT; caller is an author.",
+        "test_data": "Generated PDFs of 104,857,599 / 104,857,600 / 104,857,601 bytes (assumes 100 MiB; see open question).",
+        "steps": [
+          "Upload each file",
+          "Record status code and S3 state for each"
+        ],
+        "expected_result": "104,857,599 and 104,857,600 bytes return 201; 104,857,601 returns 413 FILE_TOO_LARGE and nothing is stored; the oversized body is rejected without being fully buffered in memory.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_upload_size_boundary_100_mb"
+      },
+      {
+        "ref": "TC05",
+        "title": "Per-manuscript file count boundary at 20 files",
+        "acceptance_criteria": [
+          "AC2"
+        ],
+        "test_type": "API",
+        "technique": "Boundary Value Analysis",
+        "category": "Edge Case",
+        "priority": "P1",
+        "preconditions": "Manuscript M-1001 in DRAFT with 19 AVAILABLE files.",
+        "test_data": "Two distinct small PDFs (different checksums).",
+        "steps": [
+          "Upload the first PDF (20th file)",
+          "Upload the second PDF (21st file)"
+        ],
+        "expected_result": "20th upload returns 201; 21st returns 409 FILE_LIMIT_REACHED; file count stays 20.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_upload_file_count_limit_20"
+      },
+      {
+        "ref": "TC06",
+        "title": "Clean scan result moves file to AVAILABLE and allows download",
+        "acceptance_criteria": [
+          "AC3"
+        ],
+        "test_type": "Integration",
+        "technique": "State Transition",
+        "category": "Positive",
+        "priority": "P0",
+        "preconditions": "submission-service with ClamAV testcontainer and moto S3; file F-1 uploaded and PENDING_SCAN.",
+        "test_data": "Benign PDF fixture.",
+        "steps": [
+          "Attempt GET /v1/manuscripts/M-1001/files/F-1/download before the scan completes",
+          "Run the scan worker",
+          "Attempt the download again"
+        ],
+        "expected_result": "First download returns 409 FILE_NOT_YET_AVAILABLE; after scanning status is AVAILABLE; second download returns 200 with identical bytes.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_clean_scan_marks_file_available"
+      },
+      {
+        "ref": "TC07",
+        "title": "Infected file is quarantined and never downloadable",
+        "acceptance_criteria": [
+          "AC3"
+        ],
+        "test_type": "Security",
+        "technique": "State Transition",
+        "category": "Negative",
+        "priority": "P0",
+        "preconditions": "ClamAV testcontainer; caller roles: author, handling editor, admin.",
+        "test_data": "EICAR standard antivirus test file wrapped in a ZIP named source.zip.",
+        "steps": [
+          "Upload the EICAR ZIP",
+          "Run the scan worker",
+          "Attempt download as author, editor and admin",
+          "List files for the manuscript"
+        ],
+        "expected_result": "Status is QUARANTINED; all three download attempts return 403 FILE_QUARANTINED and no presigned URL is ever issued; the file is listed with status QUARANTINED only.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_infected_file_quarantined_and_not_downloadable"
+      },
+      {
+        "ref": "TC08",
+        "title": "Scanner outage leaves file PENDING_SCAN and retries",
+        "acceptance_criteria": [
+          "AC3"
+        ],
+        "test_type": "Integration",
+        "technique": "Error Guessing",
+        "category": "Edge Case",
+        "priority": "P1",
+        "preconditions": "ClamAV container stopped before the scan job runs.",
+        "test_data": "Benign PDF.",
+        "steps": [
+          "Upload the PDF",
+          "Run the scan worker while ClamAV is down",
+          "Attempt download",
+          "Start ClamAV and let the retry run"
+        ],
+        "expected_result": "File stays PENDING_SCAN and is not downloadable while the scanner is down; the job is retried (not dropped) and the file becomes AVAILABLE once the scanner is back.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_scanner_outage_keeps_file_pending_and_retries"
+      },
+      {
+        "ref": "TC09",
+        "title": "Re-uploading an identical file returns the existing record",
+        "acceptance_criteria": [
+          "AC4"
+        ],
+        "test_type": "Integration",
+        "technique": "Equivalence Partitioning",
+        "category": "Positive",
+        "priority": "P2",
+        "preconditions": "Manuscript M-1001 already holds file F-1 (checksum X); manuscript M-1002 exists for the same author.",
+        "test_data": "The same PDF bytes as F-1 under a different filename (copy.pdf).",
+        "steps": [
+          "Upload copy.pdf to M-1001",
+          "Count S3 objects and file records for M-1001",
+          "Upload copy.pdf to M-1002"
+        ],
+        "expected_result": "M-1001 upload returns 200 with file_id F-1 and counts are unchanged; M-1002 upload returns 201 with a new file_id (dedup is per manuscript).",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_duplicate_upload_same_manuscript_is_idempotent"
+      },
+      {
+        "ref": "TC10",
+        "title": "Non-author cannot upload",
+        "acceptance_criteria": [
+          "AC5"
+        ],
+        "test_type": "Security",
+        "technique": "Equivalence Partitioning",
+        "category": "Negative",
+        "priority": "P0",
+        "preconditions": "Manuscript M-1001 in DRAFT authored by A-1.",
+        "test_data": "Callers: author of a different manuscript (A-9), a reviewer (R-3), unauthenticated request; small valid PDF.",
+        "steps": [
+          "Upload as each caller",
+          "Check S3 and database"
+        ],
+        "expected_result": "A-9 and R-3 receive 403 NOT_MANUSCRIPT_AUTHOR; unauthenticated receives 401; nothing is stored.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_upload_by_non_author_is_forbidden"
+      },
+      {
+        "ref": "TC11",
+        "title": "Uploads are allowed only in DRAFT and REVISION_REQUESTED",
+        "acceptance_criteria": [
+          "AC5"
+        ],
+        "test_type": "API",
+        "technique": "State Transition",
+        "category": "Negative",
+        "priority": "P1",
+        "preconditions": "One manuscript per state, all authored by A-1.",
+        "test_data": "States: DRAFT, REVISION_REQUESTED, SUBMITTED, UNDER_REVIEW, ACCEPTED, REJECTED, WITHDRAWN; small valid PDF.",
+        "steps": [
+          "Upload the PDF to each manuscript as A-1 (parametrised by state)"
+        ],
+        "expected_result": "DRAFT and REVISION_REQUESTED return 201; every other state returns 409 MANUSCRIPT_NOT_EDITABLE with nothing stored.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_upload_allowed_only_in_editable_states"
+      },
+      {
+        "ref": "TC12",
+        "title": "Archive bomb is contained without exhausting resources",
+        "acceptance_criteria": [
+          "AC6"
+        ],
+        "test_type": "Security",
+        "technique": "Error Guessing",
+        "category": "Negative",
+        "priority": "P0",
+        "preconditions": "submission-service pod running with its production memory limit (e.g. 512 MiB) in a testcontainer; a second upload in flight.",
+        "test_data": "Nested ZIP of 46 KB that expands to > 4 GB; flat ZIP with one 10 GB zero-filled entry compressed to ~10 MB.",
+        "steps": [
+          "Upload each archive",
+          "Monitor container memory and disk during processing",
+          "Upload a normal PDF concurrently"
+        ],
+        "expected_result": "Each archive ends REJECTED (413/415) or QUARANTINED with reason ARCHIVE_BOMB; the container is not OOM-killed and does not exceed its limits; the concurrent PDF upload succeeds.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_zip_bomb_is_contained"
+      }
+    ]
+  },
+  "revision": 1,
+  "generated_at": "2026-12-22T00:03:53+00:00",
+  "generator": "claude-opus-5-5 (seed)",
+  "issue_fingerprint": "c099a0d1056bfec0",
+  "quality_warnings": [],
+  "review": {
+    "TC01": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC02": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC03": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC04": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC05": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC06": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC07": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC08": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC09": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC10": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC11": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC12": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    }
+  }
+}

@@ -1,0 +1,44 @@
+name: Bug report
+description: Something in a ScholarFlow service is broken
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: service
+    attributes:
+      label: Service
+      options:
+        - submission-service
+        - peer-review-service
+        - research-integrity-service
+        - metadata-service
+        - search-service
+        - content-delivery-service
+        - billing-service
+        - api-gateway
+        - not sure
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happens
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include IDs/DOIs, requests and payloads; the test agent turns these into a regression test.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      options: [critical, major, minor, cosmetic]

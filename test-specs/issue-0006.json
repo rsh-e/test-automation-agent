@@ -1,0 +1,327 @@
+{
+  "schema_version": "1.0",
+  "issue": {
+    "number": 6,
+    "title": "Similarity check thresholds should gate manuscripts for editor review",
+    "body": "After submission, research-integrity-service sends the manuscript to the similarity provider and gets back an overall similarity % and per-source matches.\n\nPlease implement gating rules:\n- Overall similarity > 30% **or** any single source > 10% → flag `SIMILARITY_REVIEW_REQUIRED`, editor must acknowledge before sending to reviewers.\n- Exclude bibliography and quoted text from the calculation (provider supports these as request options).\n- Matches against the author's own preprint (same DOI as declared in the submission's preprint field) are excluded from the single-source rule.\n- If the provider hasn't responded within 15 minutes, mark `SIMILARITY_CHECK_PENDING` and retry; the manuscript can't go to reviewers in that state.\n- Integrity report stored and visible to editors only, never to authors or reviewers.",
+    "url": "https://github.com/scholarflow-org/scholarflow/issues/6",
+    "labels": [
+      "enhancement",
+      "research-integrity-service"
+    ],
+    "state": "open",
+    "author": "kofi-sentinel",
+    "updated_at": ""
+  },
+  "spec": {
+    "summary": "research-integrity-service gates submitted manuscripts on similarity results: overall similarity above 30% or any single source above 10% sets SIMILARITY_REVIEW_REQUIRED, which an editor must acknowledge before reviewers can be invited. Bibliography and quotes are excluded via provider options, and matches to the author's declared preprint DOI are excluded from the single-source rule. If no provider result arrives within 15 minutes the manuscript is SIMILARITY_CHECK_PENDING (blocked) and the check is retried. Reports are visible to editors only.",
+    "service": "research-integrity-service",
+    "issue_kind": "Feature",
+    "risk": "High",
+    "risk_rationale": "Plagiarism reaching peer review or publication leads to retractions; leaking reports to authors or reviewers is a confidentiality breach.",
+    "assumptions": [
+      "Percentages are provided with one decimal place; thresholds are strict 'greater than'.",
+      "Results under thresholds set status SIMILARITY_PASSED.",
+      "Editor acknowledgement is made by the handling editor via POST /v1/manuscripts/{id}/similarity/acknowledge."
+    ],
+    "open_questions": [
+      "Does the preprint exclusion also apply to the overall similarity percentage, or only the single-source rule?",
+      "How many retries after the 15-minute timeout, and what happens when they are exhausted?",
+      "Can the editor-in-chief as well as the handling editor acknowledge?",
+      "What precision does the provider return (integer or decimal)?"
+    ],
+    "out_of_scope": [
+      "Image manipulation checks",
+      "Choice of similarity provider",
+      "Author-facing similarity summaries"
+    ],
+    "acceptance_criteria": [
+      {
+        "ref": "AC1",
+        "title": "Thresholds flag manuscripts",
+        "given": "a similarity result",
+        "when": "overall > 30% or any single source > 10%",
+        "then": "status is SIMILARITY_REVIEW_REQUIRED; otherwise SIMILARITY_PASSED",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC2",
+        "title": "Bibliography and quotes are excluded",
+        "given": "a manuscript sent to the provider",
+        "when": "the request is made",
+        "then": "it sets exclude_bibliography=true and exclude_quotes=true",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC3",
+        "title": "Own preprint excluded from single-source rule",
+        "given": "a submission declaring preprint DOI 10.1101/2026.01.15.123456",
+        "when": "a match source has that DOI",
+        "then": "that source is ignored for the single-source rule",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC4",
+        "title": "Editor must acknowledge before review",
+        "given": "a manuscript in SIMILARITY_REVIEW_REQUIRED",
+        "when": "an editor tries to invite reviewers",
+        "then": "the invite is rejected with 409 SIMILARITY_ACK_REQUIRED until the editor acknowledges, after which invites succeed",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC5",
+        "title": "Provider timeouts block and retry",
+        "given": "the provider has not responded",
+        "when": "15 minutes have elapsed since the request",
+        "then": "status is SIMILARITY_CHECK_PENDING, a retry is scheduled, and reviewer invites are rejected with 409",
+        "priority": "Must"
+      },
+      {
+        "ref": "AC6",
+        "title": "Report visible to editors only",
+        "given": "a stored integrity report",
+        "when": "an editor, an author or a reviewer requests it",
+        "then": "editors receive 200; authors and reviewers receive 403",
+        "priority": "Must"
+      }
+    ],
+    "test_cases": [
+      {
+        "ref": "TC01",
+        "title": "Overall similarity boundary at 30%",
+        "acceptance_criteria": [
+          "AC1"
+        ],
+        "test_type": "Unit",
+        "technique": "Boundary Value Analysis",
+        "category": "Edge Case",
+        "priority": "P0",
+        "preconditions": "None (SimilarityGate.evaluate).",
+        "test_data": "Overall 29.9, 30.0, 30.1 with max single source 2.0.",
+        "steps": [
+          "Evaluate each result"
+        ],
+        "expected_result": "29.9 and 30.0 -> SIMILARITY_PASSED; 30.1 -> SIMILARITY_REVIEW_REQUIRED.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_overall_similarity_boundary_30_percent"
+      },
+      {
+        "ref": "TC02",
+        "title": "Single-source boundary at 10%",
+        "acceptance_criteria": [
+          "AC1"
+        ],
+        "test_type": "Unit",
+        "technique": "Boundary Value Analysis",
+        "category": "Edge Case",
+        "priority": "P0",
+        "preconditions": "None.",
+        "test_data": "Overall 15.0; max single source 9.9, 10.0, 10.1.",
+        "steps": [
+          "Evaluate each result"
+        ],
+        "expected_result": "9.9 and 10.0 -> SIMILARITY_PASSED; 10.1 -> SIMILARITY_REVIEW_REQUIRED.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_single_source_boundary_10_percent"
+      },
+      {
+        "ref": "TC03",
+        "title": "Combined threshold rules",
+        "acceptance_criteria": [
+          "AC1"
+        ],
+        "test_type": "Unit",
+        "technique": "Decision Table",
+        "category": "Positive",
+        "priority": "P1",
+        "preconditions": "None.",
+        "test_data": "(overall, single): (25, 5), (35, 5), (25, 12), (35, 12).",
+        "steps": [
+          "Evaluate each combination"
+        ],
+        "expected_result": "Only (25, 5) passes; the other three require review, with reasons [OVERALL], [SINGLE_SOURCE], [OVERALL, SINGLE_SOURCE].",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_similarity_rules_decision_table"
+      },
+      {
+        "ref": "TC04",
+        "title": "Matches to the declared preprint are excluded from the single-source rule",
+        "acceptance_criteria": [
+          "AC3"
+        ],
+        "test_type": "Unit",
+        "technique": "Decision Table",
+        "category": "Edge Case",
+        "priority": "P1",
+        "preconditions": "Submission preprint DOI 10.1101/2026.01.15.123456.",
+        "test_data": "Overall 22%; sources: preprint DOI 18%, other DOI 4%. Variant: same 18% from 10.1101/2025.11.02.999999 (not the author's).",
+        "steps": [
+          "Evaluate both variants"
+        ],
+        "expected_result": "Own preprint variant -> SIMILARITY_PASSED; other-DOI variant -> SIMILARITY_REVIEW_REQUIRED [SINGLE_SOURCE].",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_own_preprint_excluded_from_single_source_rule"
+      },
+      {
+        "ref": "TC05",
+        "title": "Provider request excludes bibliography and quotes",
+        "acceptance_criteria": [
+          "AC2"
+        ],
+        "test_type": "Integration",
+        "technique": "Happy Path",
+        "category": "Positive",
+        "priority": "P1",
+        "preconditions": "Provider API mocked with respx.",
+        "test_data": "Submitted manuscript M-6001.",
+        "steps": [
+          "Trigger the similarity check",
+          "Inspect the outgoing request body"
+        ],
+        "expected_result": "Body contains exclude_bibliography=true and exclude_quotes=true.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_provider_request_excludes_bibliography_and_quotes"
+      },
+      {
+        "ref": "TC06",
+        "title": "Reviewer invites blocked until editor acknowledges",
+        "acceptance_criteria": [
+          "AC4"
+        ],
+        "test_type": "API",
+        "technique": "State Transition",
+        "category": "Negative",
+        "priority": "P0",
+        "preconditions": "Manuscript M-6002 in SIMILARITY_REVIEW_REQUIRED; handling editor token.",
+        "test_data": "Reviewer R-1 with no conflicts.",
+        "steps": [
+          "POST invitation for R-1",
+          "POST /similarity/acknowledge",
+          "POST invitation for R-1 again"
+        ],
+        "expected_result": "First invite 409 SIMILARITY_ACK_REQUIRED; acknowledge 200 with ack timestamp and editor id; second invite 201.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_invites_blocked_until_similarity_acknowledged"
+      },
+      {
+        "ref": "TC07",
+        "title": "Timeout at 15 minutes sets PENDING and schedules a retry",
+        "acceptance_criteria": [
+          "AC5"
+        ],
+        "test_type": "Integration",
+        "technique": "Boundary Value Analysis",
+        "category": "Edge Case",
+        "priority": "P1",
+        "preconditions": "Frozen clock; provider never responds.",
+        "test_data": "Check requested at 10:00:00Z; clock advanced to 10:14:59Z then 10:15:00Z.",
+        "steps": [
+          "Run the timeout sweeper at each time",
+          "Read status and scheduled jobs"
+        ],
+        "expected_result": "At 10:14:59 status is still AWAITING_RESULT; at 10:15:00 status is SIMILARITY_CHECK_PENDING and one retry job exists.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_provider_timeout_sets_pending_and_retries"
+      },
+      {
+        "ref": "TC08",
+        "title": "Manuscript in SIMILARITY_CHECK_PENDING cannot be sent to reviewers",
+        "acceptance_criteria": [
+          "AC5"
+        ],
+        "test_type": "API",
+        "technique": "State Transition",
+        "category": "Negative",
+        "priority": "P0",
+        "preconditions": "Manuscript M-6003 in SIMILARITY_CHECK_PENDING.",
+        "test_data": "Handling editor token; reviewer R-2.",
+        "steps": [
+          "POST invitation for R-2"
+        ],
+        "expected_result": "409 SIMILARITY_CHECK_PENDING; no invitation created.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_pending_similarity_blocks_reviewer_invites"
+      },
+      {
+        "ref": "TC09",
+        "title": "Integrity report access by role",
+        "acceptance_criteria": [
+          "AC6"
+        ],
+        "test_type": "Security",
+        "technique": "Decision Table",
+        "category": "Negative",
+        "priority": "P0",
+        "preconditions": "Report stored for M-6004.",
+        "test_data": "Callers: handling editor, editor-in-chief, corresponding author, invited reviewer, unauthenticated.",
+        "steps": [
+          "GET /v1/manuscripts/M-6004/integrity-report as each caller"
+        ],
+        "expected_result": "Editors 200; author 403; reviewer 403; unauthenticated 401. Report is not embedded in any author- or reviewer-facing payload.",
+        "automation": "Automate - pytest",
+        "pytest_name": "test_integrity_report_visible_to_editors_only"
+      }
+    ]
+  },
+  "revision": 1,
+  "generated_at": "2026-12-22T00:03:53+00:00",
+  "generator": "claude-opus-5-5 (seed)",
+  "issue_fingerprint": "11c523583f4b5484",
+  "quality_warnings": [],
+  "review": {
+    "TC01": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC02": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC03": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC04": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC05": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC06": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC07": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC08": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    },
+    "TC09": {
+      "execution_status": "Not Run",
+      "review_status": "Pending Review",
+      "reviewer": "",
+      "notes": ""
+    }
+  }
+}

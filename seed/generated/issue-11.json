@@ -1,0 +1,276 @@
+{
+  "summary": "submission-service publishes ManuscriptStatusChanged to Kafka topic manuscripts.status.v1 on every manuscript state transition, using a transactional outbox so an event exists if and only if the state change committed. The Avro schema (event_id, manuscript_id, previous_status, new_status, occurred_at in UTC ms, actor_id, correlation_id) is registered with BACKWARD compatibility; manuscript_id is the partition key to preserve per-manuscript order; delivery is at-least-once with consumers de-duplicating on event_id; and relay lag above 60 seconds raises an alert.",
+  "service": "submission-service",
+  "issue_kind": "Feature",
+  "risk": "High",
+  "risk_rationale": "Every downstream service (review, integrity, DOI, billing) will depend on these events; lost, duplicated-without-id or out-of-order events cause inconsistent state across the platform.",
+  "assumptions": [
+    "The relay polls the outbox table every 500 ms and marks rows sent after the broker acknowledges (acks=all).",
+    "Lag is measured as the age of the oldest unsent outbox row, exposed as metric outbox_oldest_unsent_seconds.",
+    "Schema compatibility checks run in CI against the registry."
+  ],
+  "open_questions": [
+    "How long are sent outbox rows retained before cleanup?",
+    "Should the relay also emit events for manuscript creation (no previous_status)?",
+    "Who owns the lag alert (Team Atlas on-call or platform)?"
+  ],
+  "out_of_scope": [
+    "Migrating consumers off DB polling",
+    "Other manuscript events (file uploaded, author changed)"
+  ],
+  "acceptance_criteria": [
+    {
+      "ref": "AC1",
+      "title": "Event published for each transition",
+      "given": "a manuscript in DRAFT",
+      "when": "it transitions to SUBMITTED",
+      "then": "one ManuscriptStatusChanged with all schema fields populated, previous_status=DRAFT, new_status=SUBMITTED and occurred_at in UTC with millisecond precision is published to manuscripts.status.v1",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC2",
+      "title": "Schema evolution is BACKWARD compatible",
+      "given": "the schema in Schema Registry",
+      "when": "a new version is proposed",
+      "then": "backward-compatible changes are accepted and incompatible changes are rejected before deployment",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC3",
+      "title": "Outbox atomicity",
+      "given": "a state transition",
+      "when": "the transaction commits or rolls back, or Kafka is unavailable",
+      "then": "an event is eventually published if and only if the transition committed",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC4",
+      "title": "Per-manuscript ordering",
+      "given": "several transitions of one manuscript in quick succession",
+      "when": "events are consumed",
+      "then": "they arrive on the same partition in transition order",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC5",
+      "title": "At-least-once with stable event_id",
+      "given": "the relay fails after publishing but before marking the row sent",
+      "when": "it restarts",
+      "then": "the event may be republished with the same event_id",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC6",
+      "title": "Lag alert",
+      "given": "unsent outbox rows",
+      "when": "the oldest is more than 60 seconds old",
+      "then": "the OutboxRelayLag alert fires",
+      "priority": "Should"
+    }
+  ],
+  "test_cases": [
+    {
+      "ref": "TC01",
+      "title": "DRAFT -> SUBMITTED publishes a complete event",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Integration",
+      "technique": "Happy Path",
+      "category": "Positive",
+      "priority": "P0",
+      "preconditions": "PostgreSQL, Kafka and Schema Registry testcontainers; relay running.",
+      "test_data": "Manuscript M-1101 in DRAFT; actor A-1; correlation id c-123.",
+      "steps": [
+        "Submit M-1101",
+        "Consume from manuscripts.status.v1 with the Avro deserializer"
+      ],
+      "expected_result": "One event: valid UUID event_id, manuscript_id=M-1101, previous_status=DRAFT, new_status=SUBMITTED, occurred_at UTC with ms precision, actor_id=A-1, correlation_id=c-123.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_transition_publishes_complete_event"
+    },
+    {
+      "ref": "TC02",
+      "title": "Schema changes are checked for BACKWARD compatibility",
+      "acceptance_criteria": [
+        "AC2"
+      ],
+      "test_type": "Contract",
+      "technique": "Equivalence Partitioning",
+      "category": "Negative",
+      "priority": "P1",
+      "preconditions": "Schema Registry testcontainer with v1 registered, compatibility BACKWARD.",
+      "test_data": "v2a adds optional field 'reason' with default null; v2b removes 'actor_id'; v2c changes occurred_at type to string.",
+      "steps": [
+        "Check each candidate against the registry compatibility API"
+      ],
+      "expected_result": "v2a is compatible; v2b and v2c are rejected as incompatible.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_schema_backward_compatibility"
+    },
+    {
+      "ref": "TC03",
+      "title": "Rolled-back transition produces no event",
+      "acceptance_criteria": [
+        "AC3"
+      ],
+      "test_type": "Integration",
+      "technique": "Error Guessing",
+      "category": "Negative",
+      "priority": "P0",
+      "preconditions": "Fault injected after the status UPDATE and outbox INSERT, before COMMIT.",
+      "test_data": "Manuscript M-1102 in DRAFT.",
+      "steps": [
+        "Attempt submission (transaction raises and rolls back)",
+        "Wait 5 relay cycles",
+        "Inspect outbox table and topic"
+      ],
+      "expected_result": "Manuscript still DRAFT; no outbox row; no event on the topic.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_rolled_back_transition_emits_no_event"
+    },
+    {
+      "ref": "TC04",
+      "title": "Event is published after Kafka recovers",
+      "acceptance_criteria": [
+        "AC3"
+      ],
+      "test_type": "Integration",
+      "technique": "Error Guessing",
+      "category": "Edge Case",
+      "priority": "P0",
+      "preconditions": "Kafka container paused before the transition.",
+      "test_data": "Manuscript M-1103 in DRAFT.",
+      "steps": [
+        "Submit M-1103",
+        "Confirm DB state SUBMITTED and outbox row unsent",
+        "Unpause Kafka",
+        "Consume the topic"
+      ],
+      "expected_result": "Transition commits while Kafka is down; once Kafka is back exactly one event for M-1103 is published and the row is marked sent.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_event_published_after_kafka_recovers"
+    },
+    {
+      "ref": "TC05",
+      "title": "Relay crash after publish republishes with the same event_id",
+      "acceptance_criteria": [
+        "AC5"
+      ],
+      "test_type": "Integration",
+      "technique": "Error Guessing",
+      "category": "Edge Case",
+      "priority": "P1",
+      "preconditions": "Relay patched to crash after broker ack, before marking the row sent.",
+      "test_data": "Manuscript M-1104 transition.",
+      "steps": [
+        "Trigger the transition",
+        "Let the relay crash and restart",
+        "Consume all events for M-1104"
+      ],
+      "expected_result": "Two deliveries with identical event_id and payload; row marked sent after restart.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_relay_crash_republishes_same_event_id"
+    },
+    {
+      "ref": "TC06",
+      "title": "Rapid transitions are consumed in order",
+      "acceptance_criteria": [
+        "AC4"
+      ],
+      "test_type": "Integration",
+      "technique": "State Transition",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "Topic with 12 partitions.",
+      "test_data": "M-1105: DRAFT -> SUBMITTED -> UNDER_REVIEW -> REVISION_REQUESTED within 100 ms.",
+      "steps": [
+        "Perform the transitions",
+        "Consume events for M-1105"
+      ],
+      "expected_result": "Three events on one partition in that order, each previous_status equal to the prior new_status.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_events_for_one_manuscript_are_ordered"
+    },
+    {
+      "ref": "TC07",
+      "title": "Partition key is manuscript_id",
+      "acceptance_criteria": [
+        "AC4"
+      ],
+      "test_type": "Unit",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P2",
+      "preconditions": "Relay producer with mocked Kafka producer.",
+      "test_data": "Outbox rows for M-1 and M-2.",
+      "steps": [
+        "Run one relay cycle",
+        "Inspect produce() calls"
+      ],
+      "expected_result": "Each record key equals its manuscript_id.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_partition_key_is_manuscript_id"
+    },
+    {
+      "ref": "TC08",
+      "title": "Invalid transition emits no event",
+      "acceptance_criteria": [
+        "AC3"
+      ],
+      "test_type": "Integration",
+      "technique": "State Transition",
+      "category": "Negative",
+      "priority": "P2",
+      "preconditions": "Manuscript M-1106 ACCEPTED.",
+      "test_data": "Attempt ACCEPTED -> DRAFT.",
+      "steps": [
+        "Call the transition API",
+        "Inspect outbox and topic"
+      ],
+      "expected_result": "API returns 409 INVALID_TRANSITION; no outbox row; no event.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_invalid_transition_emits_no_event"
+    },
+    {
+      "ref": "TC09",
+      "title": "Lag alert boundary at 60 seconds",
+      "acceptance_criteria": [
+        "AC6"
+      ],
+      "test_type": "Unit",
+      "technique": "Boundary Value Analysis",
+      "category": "Edge Case",
+      "priority": "P2",
+      "preconditions": "Prometheus rule unit test (promtool) with synthetic series.",
+      "test_data": "outbox_oldest_unsent_seconds = 59, 60, 61 sustained for the rule's 'for' duration.",
+      "steps": [
+        "Run promtool test rules"
+      ],
+      "expected_result": "59 and 60 do not fire; 61 fires OutboxRelayLag.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_outbox_lag_alert_threshold"
+    },
+    {
+      "ref": "TC10",
+      "title": "peer-review-service consumer contract for ManuscriptStatusChanged",
+      "acceptance_criteria": [
+        "AC1",
+        "AC2"
+      ],
+      "test_type": "Contract",
+      "technique": "Happy Path",
+      "category": "Positive",
+      "priority": "P2",
+      "preconditions": "Pact broker; peer-review-service consumer message pact.",
+      "test_data": "Message with new_status=SUBMITTED.",
+      "steps": [
+        "Run consumer test in peer-review-service",
+        "Verify in submission-service CI"
+      ],
+      "expected_result": "Verification passes; renaming new_status fails it.",
+      "automation": "Automate - contract (Pact)",
+      "pytest_name": "test_manuscript_status_changed_consumer_contract"
+    }
+  ]
+}

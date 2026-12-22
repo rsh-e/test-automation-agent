@@ -1,0 +1,241 @@
+{
+  "summary": "peer-review-service screens reviewers for conflicts of interest with a manuscript: shared current institution (ROR ID), co-authorship with any author in the last 36 months, presence on the author's opposed-reviewers list, or being an author. Conflicted reviewers are hidden from suggestions and rejected by the invite API with reason codes. An editor-in-chief may override the institution and co-authorship rules with a justification of at least 20 characters; the opposed and is-author rules can never be overridden. Every override is audited.",
+  "service": "peer-review-service",
+  "issue_kind": "Feature",
+  "risk": "High",
+  "risk_rationale": "Missed conflicts compromise the integrity of peer review (COPE), can force retractions and damage the publisher's reputation.",
+  "assumptions": [
+    "The 36-month window is measured back from the invitation date (UTC) to the co-authored paper's publication date.",
+    "Reviewer-is-author matching uses ORCID iD when present, otherwise normalised email.",
+    "Reason codes: INSTITUTION, CO_AUTHORSHIP, OPPOSED_REVIEWER, IS_AUTHOR.",
+    "The invite API returns 409 CONFLICT_OF_INTEREST for a conflicted reviewer without a valid override."
+  ],
+  "open_questions": [
+    "Is a co-authored paper published exactly 36 months before the invitation date inside or outside the window?",
+    "Should the 36-month window be measured from the submission date or the invitation date?",
+    "Do past (ended) affiliations count, or only current ones as the issue states?",
+    "Can an editor-in-chief who is themself an author of the manuscript perform overrides?"
+  ],
+  "out_of_scope": [
+    "Reviewer recommendation ranking",
+    "Collecting co-authorship data from external sources"
+  ],
+  "acceptance_criteria": [
+    {
+      "ref": "AC1",
+      "title": "Each conflict rule is detected",
+      "given": "a manuscript with authors and a candidate reviewer",
+      "when": "the reviewer shares a current ROR ID with an author, co-authored with an author within 36 months, is on the opposed list, or is an author",
+      "then": "the screening result is conflicted with the matching reason code(s) INSTITUTION, CO_AUTHORSHIP, OPPOSED_REVIEWER or IS_AUTHOR",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC2",
+      "title": "Conflicted reviewers are hidden from suggestions",
+      "given": "a manuscript with conflicted and non-conflicted candidates",
+      "when": "a handling editor requests reviewer suggestions",
+      "then": "only non-conflicted reviewers are returned by default",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC3",
+      "title": "Invites to conflicted reviewers are rejected",
+      "given": "a conflicted reviewer",
+      "when": "an editor calls the invite API without an override",
+      "then": "the API returns 409 CONFLICT_OF_INTEREST listing every applicable reason code and no invitation is created",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC4",
+      "title": "Only EIC overrides, only rules 1-2, with justification",
+      "given": "a conflicted reviewer",
+      "when": "an editor submits an override",
+      "then": "it is accepted only if the caller is editor-in-chief, every conflict reason is INSTITUTION or CO_AUTHORSHIP, and the justification has at least 20 characters; otherwise 403 or 422",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC5",
+      "title": "Overrides are audited",
+      "given": "an accepted override",
+      "when": "the invitation is created",
+      "then": "an audit record stores editor id, UTC timestamp, manuscript id, reviewer id, overridden rule(s) and justification",
+      "priority": "Must"
+    }
+  ],
+  "test_cases": [
+    {
+      "ref": "TC01",
+      "title": "Shared current institution is a conflict",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Unit",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P0",
+      "preconditions": "None (ConflictScreener with in-memory data).",
+      "test_data": "Author affiliation ROR https://ror.org/052gg0110; reviewer current affiliation same ROR; control reviewer with ROR https://ror.org/013meh722.",
+      "steps": [
+        "Screen both reviewers against the manuscript"
+      ],
+      "expected_result": "First reviewer: conflicted [INSTITUTION]; control reviewer: not conflicted.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_shared_current_institution_is_conflict"
+    },
+    {
+      "ref": "TC02",
+      "title": "Co-authorship window boundary at 36 months",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Unit",
+      "technique": "Boundary Value Analysis",
+      "category": "Edge Case",
+      "priority": "P0",
+      "preconditions": "Invitation date fixed at 2026-12-21 (frozen clock).",
+      "test_data": "Co-authored papers published 2023-12-22 (inside), 2023-12-20 (outside); 2023-12-21 recorded as open question.",
+      "steps": [
+        "Screen the reviewer with each co-authorship record in isolation"
+      ],
+      "expected_result": "2023-12-22 -> conflicted [CO_AUTHORSHIP]; 2023-12-20 -> not conflicted.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_coauthorship_36_month_boundary"
+    },
+    {
+      "ref": "TC03",
+      "title": "Reviewer on opposed list is a conflict",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Unit",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P0",
+      "preconditions": "Manuscript opposed-reviewers list contains reviewer R-7.",
+      "test_data": "R-7 with no other conflict.",
+      "steps": [
+        "Screen R-7"
+      ],
+      "expected_result": "Conflicted [OPPOSED_REVIEWER].",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_opposed_reviewer_is_conflict"
+    },
+    {
+      "ref": "TC04",
+      "title": "Reviewer who is an author is detected by ORCID despite different email",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Unit",
+      "technique": "Error Guessing",
+      "category": "Edge Case",
+      "priority": "P0",
+      "preconditions": "Author list contains ORCID 0000-0002-1825-0097, email j.carberry@uni.example.",
+      "test_data": "Reviewer profile: ORCID 0000-0002-1825-0097, email josiah@personal.example.",
+      "steps": [
+        "Screen the reviewer"
+      ],
+      "expected_result": "Conflicted [IS_AUTHOR].",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_reviewer_who_is_author_detected_by_orcid"
+    },
+    {
+      "ref": "TC05",
+      "title": "Ended past affiliation is not a conflict",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Unit",
+      "technique": "Equivalence Partitioning",
+      "category": "Negative",
+      "priority": "P2",
+      "preconditions": "Reviewer affiliation history: ROR 052gg0110 ended 2021-08-31; current ROR 013meh722.",
+      "test_data": "Author current ROR 052gg0110.",
+      "steps": [
+        "Screen the reviewer"
+      ],
+      "expected_result": "Not conflicted (only current institutions count, per issue; see open question).",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_past_affiliation_is_not_conflict"
+    },
+    {
+      "ref": "TC06",
+      "title": "Suggestions exclude conflicted reviewers",
+      "acceptance_criteria": [
+        "AC2"
+      ],
+      "test_type": "API",
+      "technique": "Happy Path",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "Manuscript M-3001 with candidate pool R-1..R-5 where R-2 (INSTITUTION) and R-4 (OPPOSED_REVIEWER) are conflicted.",
+      "test_data": "Handling editor token.",
+      "steps": [
+        "GET /v1/manuscripts/M-3001/reviewer-suggestions"
+      ],
+      "expected_result": "200 with exactly R-1, R-3, R-5.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_suggestions_exclude_conflicted_reviewers"
+    },
+    {
+      "ref": "TC07",
+      "title": "Invite of a conflicted reviewer returns 409 with all reasons",
+      "acceptance_criteria": [
+        "AC3"
+      ],
+      "test_type": "API",
+      "technique": "Error Guessing",
+      "category": "Negative",
+      "priority": "P0",
+      "preconditions": "Reviewer R-8 shares an institution with author 1 and co-authored with author 2 in 2025.",
+      "test_data": "Handling editor token; POST body {\"reviewer_id\": \"R-8\"}.",
+      "steps": [
+        "POST /v1/manuscripts/M-3001/invitations",
+        "Count invitations for M-3001"
+      ],
+      "expected_result": "409 CONFLICT_OF_INTEREST with reasons [INSTITUTION, CO_AUTHORSHIP]; invitation count unchanged.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_invite_conflicted_reviewer_returns_409_with_reasons"
+    },
+    {
+      "ref": "TC08",
+      "title": "Override rules by role, rule and justification length",
+      "acceptance_criteria": [
+        "AC4"
+      ],
+      "test_type": "API",
+      "technique": "Decision Table",
+      "category": "Negative",
+      "priority": "P0",
+      "preconditions": "One conflicted reviewer per rule (INSTITUTION, CO_AUTHORSHIP, OPPOSED_REVIEWER, IS_AUTHOR).",
+      "test_data": "Roles: EDITOR_IN_CHIEF, HANDLING_EDITOR; justifications of 19 and 20 characters ('Expertise is unique.' = 20).",
+      "steps": [
+        "For each role x rule x justification, POST /invitations with override {justification}"
+      ],
+      "expected_result": "Only EDITOR_IN_CHIEF + (INSTITUTION or CO_AUTHORSHIP) + 20-char justification returns 201; HANDLING_EDITOR -> 403 OVERRIDE_NOT_PERMITTED; OPPOSED_REVIEWER/IS_AUTHOR -> 422 NON_OVERRIDABLE_CONFLICT for any role; 19 chars -> 422 JUSTIFICATION_TOO_SHORT.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_override_decision_table"
+    },
+    {
+      "ref": "TC09",
+      "title": "Accepted override writes a complete audit record",
+      "acceptance_criteria": [
+        "AC5"
+      ],
+      "test_type": "Integration",
+      "technique": "Happy Path",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "peer-review-service with PostgreSQL testcontainer; EIC user E-1; reviewer R-2 conflicted [INSTITUTION].",
+      "test_data": "Justification 'Only reviewer with cryo-EM expertise in this field.'",
+      "steps": [
+        "POST override invitation as E-1",
+        "Query the audit_log table for M-3001",
+        "Attempt an override with a 19-char justification"
+      ],
+      "expected_result": "Exactly one audit row with editor_id=E-1, UTC timestamp, manuscript_id, reviewer_id=R-2, rules=[INSTITUTION], justification text; the rejected attempt writes no override audit row.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_override_is_audited"
+    }
+  ]
+}

@@ -1,0 +1,247 @@
+{
+  "summary": "Bug: search-service does not consume ArticleRetracted events, so retracted articles (e.g. 10.55555/sf.2024.000871) stay in the index with status PUBLISHED and appear as normal results. Retracted articles must remain findable but be marked RETRACTED with a link to the retraction notice, must not outrank non-retracted results of similar relevance, and already-affected index documents must be corrected.",
+  "service": "search-service",
+  "issue_kind": "Bug",
+  "risk": "High",
+  "risk_rationale": "Presenting retracted research as valid is a public research-integrity failure with reputational damage (already raised on social media).",
+  "assumptions": [
+    "The ArticleRetracted event carries doi, retraction_notice_doi and retracted_at.",
+    "Tests wait up to 60 seconds for the index to reflect a consumed event (index refresh + consumer poll).",
+    "The search API exposes status and retraction_notice_url on each result."
+  ],
+  "open_questions": [
+    "What is the required time from retraction to the search index showing RETRACTED (SLA)?",
+    "How strongly should retracted articles be demoted: below similar-relevance results only (as stated), or always below all non-retracted results?",
+    "Should expressions of concern and corrections get similar badges?"
+  ],
+  "out_of_scope": [
+    "Retraction workflow in the editorial system",
+    "Landing-page retraction banner (content-delivery-service)"
+  ],
+  "acceptance_criteria": [
+    {
+      "ref": "AC1",
+      "title": "Retraction events update the index (defect reproduction)",
+      "given": "article 10.55555/sf.2024.000871 is indexed as PUBLISHED",
+      "when": "an ArticleRetracted event for it is published",
+      "then": "searching 'graphene supercapacitor' returns the article with status RETRACTED",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC2",
+      "title": "Retracted results carry the notice link",
+      "given": "a retracted article in search results",
+      "when": "the search API or results page renders it",
+      "then": "the result has status RETRACTED, a retraction_notice_url resolving to the notice DOI, and the UI shows a RETRACTED badge; non-retracted results have neither",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC3",
+      "title": "Retracted articles remain findable",
+      "given": "a retracted article",
+      "when": "a user searches for its exact title or DOI",
+      "then": "the article is returned (not removed from the index)",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC4",
+      "title": "Retracted articles do not outrank similar results",
+      "given": "a retracted and a non-retracted article with similar relevance to a query",
+      "when": "the query is executed",
+      "then": "the non-retracted article is ranked above the retracted one",
+      "priority": "Should"
+    },
+    {
+      "ref": "AC5",
+      "title": "Existing index is corrected (regression guard)",
+      "given": "articles retracted before the fix are indexed as PUBLISHED",
+      "when": "the backfill job runs",
+      "then": "every article whose canonical status is RETRACTED is RETRACTED in the index, and a later reindex does not revert it",
+      "priority": "Must"
+    }
+  ],
+  "test_cases": [
+    {
+      "ref": "TC01",
+      "title": "Regression: retraction event marks 10.55555/sf.2024.000871 RETRACTED in search",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Integration",
+      "technique": "Regression",
+      "category": "Positive",
+      "priority": "P0",
+      "preconditions": "search-service with OpenSearch and Kafka testcontainers; article sf.2024.000871 indexed as PUBLISHED with title containing 'graphene supercapacitor'.",
+      "test_data": "ArticleRetracted {doi: 10.55555/sf.2024.000871, retraction_notice_doi: 10.55555/sf.2025.000032, retracted_at: 2025-11-14T09:00:00Z}.",
+      "steps": [
+        "Publish the event to articles.lifecycle.v1",
+        "Poll GET /v1/search?q=graphene+supercapacitor for up to 60 s"
+      ],
+      "expected_result": "The article is present with status=RETRACTED.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_retraction_event_updates_index_status"
+    },
+    {
+      "ref": "TC02",
+      "title": "Duplicate retraction events are idempotent",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Integration",
+      "technique": "Error Guessing",
+      "category": "Edge Case",
+      "priority": "P2",
+      "preconditions": "As TC01.",
+      "test_data": "Same ArticleRetracted event published twice.",
+      "steps": [
+        "Publish twice",
+        "Read the index document and consumer error metric"
+      ],
+      "expected_result": "Document status RETRACTED, version incremented at most once for status; no consumer errors.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_duplicate_retraction_event_is_idempotent"
+    },
+    {
+      "ref": "TC03",
+      "title": "Search response includes notice link only for retracted results",
+      "acceptance_criteria": [
+        "AC2"
+      ],
+      "test_type": "API",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "Index contains one RETRACTED and one PUBLISHED article matching 'perovskite'.",
+      "test_data": "Query q=perovskite.",
+      "steps": [
+        "GET /v1/search?q=perovskite"
+      ],
+      "expected_result": "Retracted result: status=RETRACTED, retraction_notice_url=https://doi.org/10.55555/sf.2025.000032; published result: status=PUBLISHED and no retraction_notice_url field.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_search_result_includes_retraction_notice_link"
+    },
+    {
+      "ref": "TC04",
+      "title": "Retracted article is still found by exact title and DOI",
+      "acceptance_criteria": [
+        "AC3"
+      ],
+      "test_type": "API",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "Retracted article indexed.",
+      "test_data": "Queries: exact quoted title; q=10.55555/sf.2024.000871.",
+      "steps": [
+        "Run both queries"
+      ],
+      "expected_result": "Both return the article as result #1 with status RETRACTED.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_retracted_article_remains_findable"
+    },
+    {
+      "ref": "TC05",
+      "title": "Retracted article ranks below a similar non-retracted one",
+      "acceptance_criteria": [
+        "AC4"
+      ],
+      "test_type": "Integration",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "Two documents with identical title/abstract text and citation counts; one RETRACTED.",
+      "test_data": "Query matching both equally.",
+      "steps": [
+        "Run the query",
+        "Compare positions and scores"
+      ],
+      "expected_result": "Non-retracted document is ranked first.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_retracted_article_ranked_below_similar_article"
+    },
+    {
+      "ref": "TC06",
+      "title": "Retraction event arriving before the article is indexed is not lost",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Integration",
+      "technique": "Error Guessing",
+      "category": "Edge Case",
+      "priority": "P1",
+      "preconditions": "Article not yet in the index.",
+      "test_data": "ArticleRetracted for sf.2026.000500, then ArticlePublished for the same DOI 5 s later.",
+      "steps": [
+        "Publish the retraction event",
+        "Publish the publication event",
+        "Poll the index"
+      ],
+      "expected_result": "Final indexed status is RETRACTED (no out-of-order overwrite back to PUBLISHED).",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_out_of_order_retraction_event_is_applied"
+    },
+    {
+      "ref": "TC07",
+      "title": "Backfill corrects previously retracted articles and survives a reindex",
+      "acceptance_criteria": [
+        "AC5"
+      ],
+      "test_type": "Integration",
+      "technique": "Regression",
+      "category": "Positive",
+      "priority": "P0",
+      "preconditions": "Canonical metadata store: 3 RETRACTED articles indexed as PUBLISHED (incl. sf.2024.000871) and 2 PUBLISHED.",
+      "test_data": "Backfill command: python -m search_service.jobs.backfill_retractions.",
+      "steps": [
+        "Run the backfill",
+        "Query each article",
+        "Run a full reindex",
+        "Query again"
+      ],
+      "expected_result": "All 3 retracted articles are RETRACTED after the backfill and after the reindex; the 2 published articles are unchanged.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_backfill_corrects_retracted_articles"
+    },
+    {
+      "ref": "TC08",
+      "title": "Results page shows a RETRACTED badge with link",
+      "acceptance_criteria": [
+        "AC2"
+      ],
+      "test_type": "End-to-End",
+      "technique": "Happy Path",
+      "category": "Positive",
+      "priority": "P2",
+      "preconditions": "Staging site with sf.2024.000871 retracted.",
+      "test_data": "Search term 'graphene supercapacitor'.",
+      "steps": [
+        "Search on the public site",
+        "Inspect the retracted result",
+        "Click the notice link"
+      ],
+      "expected_result": "Result shows a visible RETRACTED badge with accessible label; link opens the retraction notice.",
+      "automation": "Manual",
+      "pytest_name": "test_e2e_results_page_shows_retracted_badge"
+    },
+    {
+      "ref": "TC09",
+      "title": "Consumer contract for the ArticleRetracted event",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Contract",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P2",
+      "preconditions": "Schema Registry testcontainer; search-service consumer expectations recorded.",
+      "test_data": "Avro schema articles.lifecycle.v1 ArticleRetracted.",
+      "steps": [
+        "Run Pact message consumer test",
+        "Verify against the producing service"
+      ],
+      "expected_result": "Verification passes; removing retraction_notice_doi from the producer schema fails verification.",
+      "automation": "Automate - contract (Pact)",
+      "pytest_name": "test_article_retracted_event_contract"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+name: Feature request
+description: New capability for a ScholarFlow service
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: service
+    attributes:
+      label: Service
+      options:
+        - submission-service
+        - peer-review-service
+        - research-integrity-service
+        - metadata-service
+        - search-service
+        - content-delivery-service
+        - billing-service
+        - api-gateway
+        - not sure
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context / problem
+      description: Who needs this and why?
+    validations:
+      required: true
+  - type: textarea
+    id: requirements
+    attributes:
+      label: Requirements
+      description: Endpoints, rules, limits, states. Concrete numbers help the test agent write precise boundary tests.
+    validations:
+      required: true
+  - type: textarea
+    id: nfr
+    attributes:
+      label: Non-functional requirements
+      description: Performance, security, privacy, audit, availability.
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Out of scope

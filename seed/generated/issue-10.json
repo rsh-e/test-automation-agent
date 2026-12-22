@@ -1,0 +1,298 @@
+{
+  "summary": "peer-review-service handles GDPR Art. 17 erasure requests for reviewers via POST /internal/v1/reviewers/{reviewer_id}/erasure. Within 30 days (target 24 h, automated) it removes or anonymises the reviewer's name, email, affiliation, ORCID, IP addresses in access logs older than the request and suggestion-index entries, while keeping review reports pseudonymised ('Reviewer 2') so decision letters still read correctly. Reviewers under legal hold are deferred and the DPO notified. A minimal audit record without personal data is kept, and an event propagates the erasure to search-service and the analytics warehouse.",
+  "service": "peer-review-service",
+  "issue_kind": "Security/Compliance",
+  "risk": "High",
+  "risk_rationale": "Legal obligation under GDPR with regulatory fines; mistakes either leave personal data behind or destroy the scientific record.",
+  "assumptions": [
+    "Erasure is performed by an automated job that runs at least hourly.",
+    "The event is ReviewerErased on topic privacy.erasure.v1 carrying reviewer_id and request_id only.",
+    "Pseudonyms are per manuscript and match the label already used in decision letters.",
+    "Legal hold is a flag on the reviewer set by the integrity team."
+  ],
+  "open_questions": [
+    "Should access-log IP addresses recorded after the request time also be erased?",
+    "How long is the audit record itself retained?",
+    "What does the reviewer receive as confirmation, and from which system?",
+    "What happens when a legal hold is lifted: automatic resumption or a new request?"
+  ],
+  "out_of_scope": [
+    "Author erasure requests",
+    "Privacy portal UI",
+    "Erasure inside third-party systems (email provider)"
+  ],
+  "acceptance_criteria": [
+    {
+      "ref": "AC1",
+      "title": "Personal data removed",
+      "given": "reviewer R-100 with profile, logs and index entries and no legal hold",
+      "when": "the erasure job processes their request",
+      "then": "name, email, affiliation and ORCID are anonymised, IPs in access logs before the request time are removed, and R-100 is absent from suggestion indexes",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC2",
+      "title": "Review reports retained, pseudonymised",
+      "given": "R-100 wrote reports on manuscripts M-1 and M-2",
+      "when": "erasure completes",
+      "then": "the reports remain, attributed to the per-manuscript pseudonym (e.g. 'Reviewer 2') consistently in the report and decision letters",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC3",
+      "title": "Legal hold defers erasure",
+      "given": "R-100 is under legal hold",
+      "when": "an erasure request arrives",
+      "then": "status is DEFERRED_LEGAL_HOLD, no data is changed and the DPO is notified",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC4",
+      "title": "Audit record without personal data",
+      "given": "any erasure request",
+      "when": "it is processed",
+      "then": "an audit record stores request_id, received_at, completed_at and outcome, and contains no personal data",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC5",
+      "title": "Erasure propagates downstream",
+      "given": "erasure completes",
+      "when": "the job finishes",
+      "then": "a ReviewerErased event is published and search-service removes the reviewer from its indexes",
+      "priority": "Must"
+    },
+    {
+      "ref": "AC6",
+      "title": "Completed within the deadline",
+      "given": "a request received at time T",
+      "when": "the automated job runs",
+      "then": "the request is completed within 24 hours of T and never later than 30 days",
+      "priority": "Must"
+    }
+  ],
+  "test_cases": [
+    {
+      "ref": "TC01",
+      "title": "Profile personal data is anonymised",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Integration",
+      "technique": "Happy Path",
+      "category": "Positive",
+      "priority": "P0",
+      "preconditions": "PostgreSQL testcontainer; reviewer R-100 (Dr. Ana Kovač, ana.kovac@uni.example, ROR 052gg0110, ORCID 0000-0002-1825-0097).",
+      "test_data": "Erasure request ER-1 for R-100.",
+      "steps": [
+        "POST /internal/v1/reviewers/R-100/erasure",
+        "Run the erasure job",
+        "Read the reviewer row"
+      ],
+      "expected_result": "name, email, affiliation and ORCID are null or anonymised tokens; row retained with status ERASED.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_erasure_anonymises_reviewer_profile"
+    },
+    {
+      "ref": "TC02",
+      "title": "No trace of the reviewer's identifiers remains in any table",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Security",
+      "technique": "Error Guessing",
+      "category": "Negative",
+      "priority": "P0",
+      "preconditions": "As TC01, with data in invitations, emails_outbox, notes and comments tables.",
+      "test_data": "Search strings: 'Kovač', 'Kovac', 'ana.kovac@uni.example', '0000-0002-1825-0097'.",
+      "steps": [
+        "Run erasure",
+        "Full-text search every text/jsonb column in the schema for each string"
+      ],
+      "expected_result": "Zero matches in any column.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_erasure_leaves_no_pii_in_database"
+    },
+    {
+      "ref": "TC03",
+      "title": "Reports remain under a consistent pseudonym",
+      "acceptance_criteria": [
+        "AC2"
+      ],
+      "test_type": "Integration",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P0",
+      "preconditions": "R-100 was 'Reviewer 2' on M-1 and 'Reviewer 1' on M-2; decision letters reference those labels.",
+      "test_data": "Erasure request for R-100.",
+      "steps": [
+        "Run erasure",
+        "Fetch reports and decision letters for M-1 and M-2"
+      ],
+      "expected_result": "Report texts unchanged; attribution 'Reviewer 2' on M-1 and 'Reviewer 1' on M-2 in both report and letter; no name present.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_reports_retained_with_consistent_pseudonym"
+    },
+    {
+      "ref": "TC04",
+      "title": "Access-log IPs anonymised up to the request time",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Integration",
+      "technique": "Boundary Value Analysis",
+      "category": "Edge Case",
+      "priority": "P1",
+      "preconditions": "Access-log entries for R-100 at T-1d and T-1s, where T is the request time.",
+      "test_data": "IP 198.51.100.23 on both entries.",
+      "steps": [
+        "Run erasure",
+        "Read both log entries"
+      ],
+      "expected_result": "Both entries have the IP removed; no other access-log rows are modified.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_access_log_ips_anonymised_before_request_time"
+    },
+    {
+      "ref": "TC05",
+      "title": "Legal hold defers erasure and notifies the DPO",
+      "acceptance_criteria": [
+        "AC3"
+      ],
+      "test_type": "Integration",
+      "technique": "Decision Table",
+      "category": "Negative",
+      "priority": "P0",
+      "preconditions": "R-101 flagged legal_hold=true; DPO notification client spied.",
+      "test_data": "Erasure request ER-2.",
+      "steps": [
+        "Submit request",
+        "Run the job",
+        "Read reviewer data and request status"
+      ],
+      "expected_result": "Status DEFERRED_LEGAL_HOLD; reviewer data byte-identical to before; one DPO notification with request_id ER-2.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_legal_hold_defers_erasure_and_notifies_dpo"
+    },
+    {
+      "ref": "TC06",
+      "title": "Audit record contains no personal data",
+      "acceptance_criteria": [
+        "AC4"
+      ],
+      "test_type": "Security",
+      "technique": "Equivalence Partitioning",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "Completed erasure ER-1 from TC01.",
+      "test_data": "Search strings from TC02.",
+      "steps": [
+        "Read the erasure_audit row for ER-1",
+        "Search it for each string"
+      ],
+      "expected_result": "Row has request_id, received_at, completed_at, outcome=COMPLETED; no search string matches.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_erasure_audit_record_has_no_pii"
+    },
+    {
+      "ref": "TC07",
+      "title": "ReviewerErased event is published and search-service drops the reviewer",
+      "acceptance_criteria": [
+        "AC5"
+      ],
+      "test_type": "Contract",
+      "technique": "Happy Path",
+      "category": "Positive",
+      "priority": "P1",
+      "preconditions": "Kafka testcontainer; search-service consumer running in the test.",
+      "test_data": "Erasure of R-100.",
+      "steps": [
+        "Run erasure",
+        "Consume privacy.erasure.v1",
+        "Query search-service reviewer index for R-100"
+      ],
+      "expected_result": "One event with exactly reviewer_id and request_id (no PII fields); R-100 absent from the reviewer index.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_reviewer_erased_event_propagates"
+    },
+    {
+      "ref": "TC08",
+      "title": "Repeat request for an erased reviewer is idempotent",
+      "acceptance_criteria": [
+        "AC4"
+      ],
+      "test_type": "API",
+      "technique": "Error Guessing",
+      "category": "Edge Case",
+      "priority": "P2",
+      "preconditions": "R-100 already ERASED.",
+      "test_data": "Second request ER-3.",
+      "steps": [
+        "POST erasure for R-100"
+      ],
+      "expected_result": "200 with outcome ALREADY_ERASED; a new audit row is written for ER-3; no data changes and no errors.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_repeat_erasure_request_is_idempotent"
+    },
+    {
+      "ref": "TC09",
+      "title": "Erased reviewer cannot be suggested or invited",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "API",
+      "technique": "State Transition",
+      "category": "Negative",
+      "priority": "P1",
+      "preconditions": "R-100 ERASED; manuscript M-3 in reviewer selection.",
+      "test_data": "Handling editor token.",
+      "steps": [
+        "GET reviewer suggestions for M-3",
+        "POST invitation for R-100"
+      ],
+      "expected_result": "R-100 absent from suggestions; invite returns 410 REVIEWER_ERASED.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_erased_reviewer_cannot_be_invited"
+    },
+    {
+      "ref": "TC10",
+      "title": "Requests are completed within 24 hours",
+      "acceptance_criteria": [
+        "AC6"
+      ],
+      "test_type": "Integration",
+      "technique": "Boundary Value Analysis",
+      "category": "Positive",
+      "priority": "P2",
+      "preconditions": "Frozen clock; scheduler running hourly.",
+      "test_data": "Request received at 2026-12-21T10:30:00Z.",
+      "steps": [
+        "Advance the clock hour by hour, running the scheduler",
+        "Read completed_at"
+      ],
+      "expected_result": "completed_at <= 2026-12-22T10:30:00Z.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_erasure_completed_within_24_hours"
+    },
+    {
+      "ref": "TC11",
+      "title": "Erasure endpoint is not reachable from the public gateway",
+      "acceptance_criteria": [
+        "AC1"
+      ],
+      "test_type": "Security",
+      "technique": "Equivalence Partitioning",
+      "category": "Negative",
+      "priority": "P1",
+      "preconditions": "Staging environment with api-gateway in front of peer-review-service.",
+      "test_data": "Public API key; internal service token.",
+      "steps": [
+        "POST via the public gateway with the API key",
+        "POST in-cluster with the service token"
+      ],
+      "expected_result": "Public call returns 404; in-cluster call with service token returns 202.",
+      "automation": "Automate - pytest",
+      "pytest_name": "test_erasure_endpoint_internal_only"
+    }
+  ]
+}
